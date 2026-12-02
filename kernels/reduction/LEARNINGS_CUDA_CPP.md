@@ -304,3 +304,53 @@ Details in `CUDA_CPP_GENERAL.md` §11.4.
 `#pragma unroll 4` on the grid-stride loop; the time didn't change (425 us). Not yet understood
 here: what unrolling is, what "loads in flight per thread" means, and why it didn't matter at full
 occupancy (48 warps per SM). Come back to this before writing it up as a learning.
+
+---
+
+## 8. To revisit: floating-point error arithmetic, and how to use `atol` / `rtol`
+
+*Added 2026-12-02 as an open question, not a lesson yet. The user wants to understand this in a later
+session (possibly a new Claude session), so the context is written out here.*
+
+**The sentence that triggered it** (header of [`reduction_grid_stride.cu`](reduction_grid_stride.cu)):
+"far fewer atomicAdds ... so the float32 rounding error at 100M drops from ~37 to ~2-7 (tolerance ~49)".
+
+**Where those three numbers come from.** All three are at N = 100M, values uniform in [-1000, 1000],
+`mt19937 gen(42)`, RTX 4090, reference `ref` summed in `double` on the host (`main()` of each `.cu`):
+
+| number | what it is | how it was obtained |
+| --- | --- | --- |
+| **~49** | the allowed error: `tol = atol + rtol * abs(ref)` | **computed**: atol = rtol = 1e-5 (LeetGPU's values), ref = -4,890,854.23, so tol = 1e-5 + 1e-5 x 4,890,854.23 = 48.9 |
+| **~37** | `abs(got - ref)` for `reduction_warp_shuffle.cu` | **measured**, one run on 2026-12-02 (got -4,890,817.0). Over several runs it was 15-51, so it sometimes fails (§2) |
+| **~2-7** | `abs(got - ref)` for `reduction_grid_stride.cu` | **measured**, ~8 runs on 2026-12-02: 0.77 to 7.23 |
+
+So 37 and 2-7 are **observations**, not predictions. What's not understood yet is how to *estimate*
+them in advance, and why they vary run to run.
+
+**Questions to work through:**
+1. Float32 basics: 24-bit mantissa, machine epsilon (2^-23, about 1.19e-7), the spacing between
+   neighbouring floats ("ulp") and how it grows with magnitude (at ~5e10 neighbours are 4096 apart, §2).
+2. Rounding error of one addition (at most half an ulp of the result), and how errors build up over
+   many additions: worst case grows with the number of adds, random-sign errors grow more like
+   sqrt(number of adds). Why the size of the **running total** matters more than the inputs.
+3. Apply that to the kernels: per-thread register sums (8 elements in `reduction_warp_shuffle.cu`,
+   ~509 in `reduction_grid_stride.cu`), the warp shuffles, then ~97,700 vs 1,536 `atomicAdd`s into
+   `output[0]`. Can the observed 15-51 and 0.8-7 be estimated from that?
+4. Why the result changes run to run: `atomicAdd` order changes, and float addition isn't associative
+   (`(a + b) + c != a + (b + c)` in general).
+5. **`atol` and `rtol`.** The usual check is `abs(got - ref) <= atol + rtol * abs(ref)`:
+   - `rtol` (relative) scales with the size of the answer: "agree to about 5 significant digits" for 1e-5.
+   - `atol` (absolute) is a floor that matters when the answer is near 0, where `rtol * abs(ref)` would be ~0.
+   - Why the [-1000, 1000] test is harder than [0, 1000]: the sum cancels to ~5e6 instead of ~5e10, so
+     `rtol * abs(ref)` is tiny, while the rounding error still comes from the large partial sums.
+   - How to choose tolerances for a reduction, given that the error grows with N.
+6. **Different tools, different defaults** (verified 2026-12-02):
+   - LeetGPU: atol = rtol = 1e-5, float64 reference.
+   - `torch.testing.assert_close` for float32: rtol = 1.3e-6, atol = 1e-5.
+   - `triton.testing.assert_close`: atol = **1e-2**, rtol = **0** by default.
+     [`reduction_triton.py`](reduction_triton.py) passes `rtol=1e-5` and leaves atol at 1e-2.
+   - `numpy.isclose` / `allclose`: same formula, `abs(a - b) <= atol + rtol * abs(b)` (not
+     symmetric: `b` is the reference).
+
+**Starting points:** §2 (the ±2048 rounding example at ~5e10), §3 (run-to-run variation), §7
+(grid-stride accuracy table), and the check at the end of `main()` in any `.cu` here.

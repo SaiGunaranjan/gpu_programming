@@ -89,7 +89,11 @@ Measured 2026-11-28.
   tensor is smaller than `BLOCK_SIZE`, launch once and have each program `tl.atomic_add` its
   `tl.sum` into `output[0]`, like the CUDA kernels' one `atomicAdd` per block (needs `output`
   zeroed first; the order of the adds, and so the last bits, can change run to run).
-- [ ] CUDA C++ variants (see the Variants table).
+- [x] CUDA C++ variants: smem tree, smem atomic, two warp-shuffle versions, grid-stride (all done and timed, 2026-12-02).
+- [ ] **To revisit (understanding, not code): floating-point error and `atol` / `rtol`.** How the
+  numbers in `reduction_grid_stride.cu`'s header (error ~37 → ~2-7, tolerance ~49) come about, how
+  rounding error builds up in a sum, and where `atol` vs `rtol` matters. Context, where each number
+  comes from, and the questions to work through: `LEARNINGS_CUDA_CPP.md` §8.
 - [ ] CUDA C++: revisit loop unrolling / "loads in flight per thread" for `reduction_grid_stride.cu`
   (`#pragma unroll 4` didn't change the time; not yet understood, see `LEARNINGS_CUDA_CPP.md` §7).
 - [ ] CUDA C++: two-pass variant (per-block partials, then one block sums them) for bit-identical results.
