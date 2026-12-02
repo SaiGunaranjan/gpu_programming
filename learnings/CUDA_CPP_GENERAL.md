@@ -2,7 +2,7 @@
 
 Lessons that apply across problems: compiling, shared memory, barriers, floating point, launch
 configuration, debugging, memory spaces, vectorized (`float4`) access and alignment, matrices as 1-D
-storage with a 2-D view (masks, warps loading a tile), branches vs predication (warp divergence). Lessons specific to one problem live next to its code, in
+storage with a 2-D view (masks, warps loading a tile), branches vs predication (warp divergence), sizing the grid from occupancy (grid-stride loops, C++ scope rules). Lessons specific to one problem live next to its code, in
 `kernels/<op>/LEARNINGS_CUDA_CPP.md`. Triton counterpart: [`TRITON_GENERAL.md`](TRITON_GENERAL.md). Bank conflicts and coalescing:
 [`MEMORY_ACCESS_GENERAL.md`](MEMORY_ACCESS_GENERAL.md).
 
@@ -921,3 +921,93 @@ of the main loop, so with N % 4 == 0 the tail check costs nothing. In the other 
 `for (j = 0; j < N % 4; j++)` into blocks of 16, 8 and 4 iterations, because it doesn't know
 `N % 4` is at most 3. Bigger code, not slower code. To check a question like this, read the SASS
 (§5.2): `cuobjdump -sass <binary>`, then look for `BRA` (jumps) vs `FSEL` / `@P` (predication).
+
+---
+
+## 11. Sizing the grid from the GPU: occupancy API, grid-stride loops, and C++ scope rules
+
+*(added 2026-12-02, from writing `kernels/reduction/reduction_grid_stride.cu` on an RTX 4090)*
+
+### 11.1 How many blocks fit on the GPU at once: `cudaOccupancyMaxActiveBlocksPerMultiprocessor`
+
+A grid-stride kernel launches a fixed number of blocks, picked from the GPU rather than from N. The
+natural choice is "as many blocks as can be resident at the same time":
+
+```cuda
+int dev, numSMs, blocksPerSM;
+cudaGetDevice(&dev);
+cudaDeviceGetAttribute(&numSMs, cudaDevAttrMultiProcessorCount, dev);      // 128 on the RTX 4090
+cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocksPerSM, my_kernel,      // the compiled kernel
+                                              threadsPerBlock,              // 128
+                                              0);                           // dynamic smem bytes
+int maxBlocks = numSMs * blocksPerSM;                                       // 128 x 12 = 1,536
+```
+
+The API looks at the **compiled** kernel (registers per thread, static shared memory per block) plus
+the threads per block and dynamic shared memory you pass, and returns how many blocks fit on one SM.
+Whichever resource runs out first sets the limit. For the reduction kernel (12 registers, 128 B smem,
+128 threads) the limit was the SM's 1,536-thread cap: 1,536 / 128 = 12 blocks (48 warps).
+
+Take `min(maxBlocks, blocks actually needed for N)` so a small N doesn't launch empty blocks. The
+result is a ceiling, not a target: fewer blocks are often just as fast (see the reduction LEARNINGS
+§7 for the effect of using more).
+
+### 11.2 A template kernel must be passed with its template argument filled in
+
+```cuda
+template <int NUM_WARPS> __global__ void reduction_kernel(...);
+
+cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b, reduction_kernel<int>, 128, 0);       // error
+cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b, reduction_kernel<NUM_WARPS>, 128, 0); // OK
+```
+
+A template is not a function yet; `reduction_kernel<4>` is. Each template value is compiled
+separately and can use a different number of registers, so the occupancy query must name **the same
+instantiation you launch**. Here the template parameter is a *value* (`int NUM_WARPS`), so it needs a
+number such as `4` or a `const int`, not the type `int`. The error message blames the API ("no
+instance of overloaded function ... matches", argument 2 is `<unknown-type>`), not the template.
+
+### 11.3 C++ scope: globals are initialized once, and calls belong inside functions
+
+Two errors from the same file:
+
+1. **A function call can't be a statement outside a function.** Writing
+   `cudaGetDevice(&dev);` at file scope (next to the global variables) doesn't compile: outside a
+   function C++ only allows declarations (variables, functions, types). Declare the variables
+   globally if you like, but make the calls inside `main()` (or `solve()`).
+2. **A global's initializer runs once, before `main()`, not every time it is used.**
+   `int maxBlocks = blocksPerSM * numSMs;` at file scope ran when the program started, when both
+   inputs were still 0 (globals without an initializer start at zero). Filling in `numSMs` and
+   `blocksPerSM` later in `main()` doesn't update `maxBlocks`; it's not a formula. The launch then got
+   0 blocks and failed with `invalid configuration argument`. Fix: compute the product after the
+   queries, inside `main()`.
+
+Related trap: `solve()` wrote `blocksPerGrid = min(blocksPerGrid, ...)` back into the same global,
+so each call started from the previous call's result. Use a local variable for the per-call value.
+
+**`static` local variables** (noted for later; not used yet): a `static` variable inside a function
+is created once and keeps its value between calls, like a global, but only that function can see it.
+That's the usual way to make `solve()` self-contained: query the occupancy on the first call only.
+
+```cuda
+void solve(...) {
+    static int maxBlocks = 0;                 // set up once, survives between calls
+    if (maxBlocks == 0) { /* query numSMs, blocksPerSM */ maxBlocks = numSMs * blocksPerSM; }
+    ...
+}
+```
+
+### 11.4 Grid-stride loop: index and stride
+
+```cuda
+int tid = blockIdx.x * blockDim.x + threadIdx.x;        // this thread's global id
+for (int i = tid; i < N; i += blockDim.x * gridDim.x)   // stride = all threads in the grid
+    acc += input[i];
+```
+
+In every iteration the 32 lanes of a warp read 32 consecutive floats, so the loads stay coalesced.
+`tid` already includes the block's offset; adding a block offset again (left over from a block-stride
+kernel, `input[block_start + i]`) skips elements, reads past the end of the array, and shifts every
+warp's read off its 128-byte boundary (5 sectors instead of 4). In the reduction this gave an error
+of 22,000 instead of ~3, and a ~4% slowdown. `compute-sanitizer --tool memcheck` catches the
+out-of-bounds part.
