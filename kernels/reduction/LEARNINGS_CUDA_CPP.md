@@ -257,3 +257,50 @@ run the shuffle loop from stride 16 with mask `0xffffffff`. The guard on the *lo
 needed: the extra lanes hold 0, which adds nothing. This removes the `if`, the `__ballot_sync`, the
 out-of-mask reads above, and the power-of-2 assumption on `NUM_WARPS` (any `NUM_WARPS` up to 32
 works). Same speed (0.422 ms at 100M), racecheck and memcheck clean.
+
+---
+
+## 7. Grid-stride: fewer `atomicAdd`s, better accuracy (2026-12-02, `reduction_grid_stride.cu`)
+
+A fixed grid of `numSMs x blocksPerSM` = 128 x 12 = **1,536 blocks** (from the occupancy API, see
+[`CUDA_CPP_GENERAL.md`](../../learnings/CUDA_CPP_GENERAL.md) §11), each thread summing ~509 elements
+in a register through a grid-stride loop, then the same two-stage warp shuffle as §6 and one
+`atomicAdd` per block. RTX 4090, N = 100M, seed 42 (tolerance ~49).
+
+**Accuracy: this is the fix for §2.** `output[0]` now receives 1,536 additions instead of ~97,700.
+
+| variant | `atomicAdd`s into `output[0]` | abs error (several runs) |
+| --- | --- | --- |
+| `reduction_warp_shuffle.cu` | ~97,700 | 15-51 |
+| `reduction_grid_stride.cu` | 1,536 | 0.8-7.2 |
+
+The improvement comes from the per-thread **register** sums: the large running total in
+`output[0]` gets few additions, so it rounds few times. The result still changes slightly from run
+to run, because the order of the 1,536 atomics changes. For bit-identical results, use a second pass:
+per-block partials into a buffer, then one small block sums them.
+
+**Speed: about the same (425 us vs 422 us).** At 100M both are limited by DRAM bandwidth, and fewer
+blocks don't reduce the bytes read. The ~3 us (0.7%) gap is at the end of the kernel: with exactly
+one block per resident slot, all 1,536 blocks start together and finish together, so every SM does
+its final shuffle + `atomicAdd` at the same moment while no loads are running. With more blocks, a
+new block starts as soon as one finishes and the final reductions overlap with other blocks' loads:
+
+| blocks (`maxBlocks` x) | time at N = 100M |
+| --- | --- |
+| 1,536 (x1) | 425.0 us |
+| 3,072 (x2) | 425.0 us |
+| 6,144 (x4) | 422.9 us |
+| 24,576 (x16) | 423.9 us |
+| 98,304 (x64, about the old kernel's 97,657) | 421.9 us |
+
+The file keeps x1 (fewest atomics) with a commented-out `* 16`.
+
+**Bug on the way (from editing the block-stride kernel):** `input[block_start + i]` with
+`i` already starting at the global thread id. Wrong sum (error 22,430), out-of-bounds reads at the
+end of the array, and 439 us instead of 425 (every warp's read shifted off its 128-byte boundary).
+Details in `CUDA_CPP_GENERAL.md` §11.4.
+
+**To revisit: loop unrolling and "loads in flight".** Claude tested a scratch copy with
+`#pragma unroll 4` on the grid-stride loop; the time didn't change (425 us). Not yet understood
+here: what unrolling is, what "loads in flight per thread" means, and why it didn't matter at full
+occupancy (48 warps per SM). Come back to this before writing it up as a learning.

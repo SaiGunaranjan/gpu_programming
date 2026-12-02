@@ -20,7 +20,7 @@ elementwise kernels, threads must combine their values (block-level tree, then a
 | `reduction_smem_atomic.cu` | Same block layout, but every thread `atomicAdd`s each element into one shared-memory float, then one `atomicAdd` per block into `output[0]`. Kept as the contention example (see `LEARNINGS_CUDA_CPP.md` §3). | done |
 | `reduction_smem_tree_warp_shuffle.cu` | `reduction_smem_tree.cu` with the last 5 tree rounds (stride 16 … 1, inside one warp) done with `__shfl_down_sync` instead of shared memory + `__syncthreads()`. First use of a shuffle: the values still go through the 128-float shared-memory array. Matches the tree version bit for bit per block; same speed (0.421 ms at N = 100M). See `LEARNINGS_CUDA_CPP.md` §5. | done, not optimal |
 | `reduction_warp_shuffle.cu` | Register-only warp shuffle: each thread sums its 8 elements in a register (`LEARNINGS_CUDA_CPP.md` §1), every warp shuffles its register sum down to lane 0, lane 0 writes it to `warp_partialsum[4]` (one slot per warp), one `__syncthreads()`, then warp 0 shuffles those 4 values and does one `atomicAdd` per block. Same speed as the tree versions. See `LEARNINGS_CUDA_CPP.md` §6. | done; fails tolerance at 100M (too many `atomicAdd`s, §2) |
-| CUDA C++, next | Grid-stride: a fixed number of blocks, each summing many elements, so far fewer `atomicAdd`s go into `output[0]` (the fix for §2). | todo |
+| `reduction_grid_stride.cu` | Grid-stride: a fixed grid of `numSMs x blocksPerSM` blocks (1,536 on the RTX 4090, from `cudaOccupancyMaxActiveBlocksPerMultiprocessor`), each thread sums ~509 elements in a register, then the two-stage warp shuffle of `reduction_warp_shuffle.cu` and one `atomicAdd` per block. 1,536 atomics instead of ~97,700, so the error at 100M drops from 15-51 to 0.8-7.2 (the fix for §2). About the same speed. See `LEARNINGS_CUDA_CPP.md` §7. | done |
 | torch baseline (in `reduction_triton.py`) | `torch.sum(input)`, timed with `do_bench`. | done, timed |
 
 ## Benchmark shape
@@ -89,6 +89,9 @@ Measured 2026-11-28.
   `tl.sum` into `output[0]`, like the CUDA kernels' one `atomicAdd` per block (needs `output`
   zeroed first; the order of the adds, and so the last bits, can change run to run).
 - [ ] CUDA C++ variants (see the Variants table).
+- [ ] CUDA C++: revisit loop unrolling / "loads in flight per thread" for `reduction_grid_stride.cu`
+  (`#pragma unroll 4` didn't change the time; not yet understood, see `LEARNINGS_CUDA_CPP.md` §7).
+- [ ] CUDA C++: two-pass variant (per-block partials, then one block sums them) for bit-identical results.
 - [x] Timing: GPU time (cudaEvents in the `.cu` files, `do_bench` in `reduction_triton.py`), added
   2026-11-26.
 - [ ] Timing: back-to-back wall time per call (`do_bench` hides the multi-pass `solve()`'s host
