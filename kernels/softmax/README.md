@@ -57,7 +57,7 @@ really moves** (column "B/elem").
 | Variant (file @ commit) | Change | B/elem | Time (ms) | GB/s | % of spec | % of torch |
 | --- | --- | --- | --- | --- | --- | --- |
 | `softmax_triton_two_kernel.py` @ `959defc` | first version: `torch.ones(N)` starting denominators | 20 | 2.1443 | 933 | 92.5% | 161.2% |
-| `softmax_triton_two_kernel.py` @ uncommitted | `FIRST_PASS` constexpr: first pass reads only the input | 12 | **1.3106** | 916 | 90.8% | **263.8%** |
+| `softmax_triton_two_kernel.py` @ `5f196c2` | `FIRST_PASS` constexpr: first pass reads only the input | 12 | **1.3106** | 916 | 90.8% | **263.8%** |
 | torch: `max`, `exp`, `sum`, divide (LeetGPU's reference) | baseline | 24 | 3.4570 | 694 | 68.9% | 100% |
 | `y.copy_(x)` | reference: one copy | 8 | 0.8755 | 914 | 90.7% | |
 
@@ -79,7 +79,7 @@ really moves** (column "B/elem").
 | Variant (file @ commit) | `do_bench` (ms) | back-to-back wall time per call (ms) |
 | --- | --- | --- |
 | `softmax_triton_two_kernel.py` @ `959defc` | 0.0205-0.0215 | 0.152 |
-| `softmax_triton_two_kernel.py` @ uncommitted | 0.0195-0.0205 | 0.148 |
+| `softmax_triton_two_kernel.py` @ `5f196c2` | 0.0195-0.0205 | 0.148 |
 | (intermediate: `torch.tensor([1], device='cuda')`) | 0.1792 | 0.174 |
 | torch: `max`, `exp`, `sum`, divide | 0.0266 | 0.061 |
 | `y.copy_(x)` | 0.0113 | 0.009 |
