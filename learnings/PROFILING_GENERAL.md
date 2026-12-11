@@ -162,6 +162,24 @@ instruction overhead. That is the profiler's job (§10).
 
 GB/s from minimum bytes is **effective bandwidth**; the actual DRAM traffic can be higher.
 
+**Actual vs effective GB/s when versions move different bytes** *(added 2026-12-11, from
+[`kernels/softmax/`](../kernels/softmax/README.md))*. When every version of a kernel moves the same
+bytes (vector add, ReLU, transpose, reduction), the two are the same thing and GB/s ranks versions
+exactly like time. When a change **removes traffic**, they split:
+
+| softmax, N = 100M, RTX 4090 | bytes/elem | time | actual GB/s (bytes moved / t) | effective GB/s (12 B minimum / t) |
+| --- | --- | --- | --- | --- |
+| first version (extra buffer of ones) | 20 | 2.144 ms | 933 (92.5%) | 560 (55.5%) |
+| ones removed | 12 | 1.311 ms | 916 (90.8%) | 916 (90.8%) |
+
+- **Actual GB/s** says how busy DRAM was. Both versions are at the limit, so it barely changes,
+  and the slower version even reads higher (part of its time is a write-only fill, which runs faster
+  than a copy). A high actual GB/s only means the kernel is not wasting *bandwidth*; it can still be
+  wasting *bytes*.
+- **Effective GB/s** uses the same byte count for every version, so it ranks them like time does.
+  The gap between the two (933 vs 560) is the share of traffic that wasn't needed.
+- Report time first; when versions move different bytes, give both GB/s and say which is which.
+
 Use decimal units (GB = 1e9 bytes), like NVIDIA's spec sheets.
 
 ## 8. Problem size: the regimes

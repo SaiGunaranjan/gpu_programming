@@ -37,8 +37,24 @@ it can't show DRAM speed (as in the reduction, [`../reduction/README.md`](../red
 One row per revision; see the timing method in [`../README.md`](../README.md#timing-method).
 Measured 2026-12-11 by Claude with a scratch harness (not in the repo; the script's own timing code
 is still to be written): `triton.testing.do_bench(warmup=50, rep=500)`, median of 3 runs (the runs
-agreed to within 1 us), input `torch.randn` with seed 42. **GB/s uses the bytes each variant
-really moves** (column "B/elem").
+agreed to within 1 us), input `torch.randn` with seed 42.
+
+**Why two GB/s columns here.** In the earlier operators (vector add, ReLU, transpose, reduction)
+every version moved the same bytes, so GB/s = bytes / time ranked the versions exactly like time
+did: faster always meant more GB/s. Here the versions move **different** amounts (20, 12 and 24 B
+per element), so time and actual GB/s can disagree: the first version has the higher actual GB/s
+but is slower. Effective GB/s puts every row back on the same byte count.
+
+How the columns are computed:
+- **Actual GB/s** = bytes the variant really moves (column "B/elem" x N) / time. It shows how busy
+  DRAM was, not how much useful work was done.
+- **Effective GB/s** = the bytes the job needs at minimum (12 B per element for a two-kernel
+  softmax: read, read again, write) / time. Same numerator for every row, so it ranks the rows the
+  same way as time does.
+- **% of spec** = GB/s / 1,008 GB/s, the theoretical DRAM peak below (10501 MHz x 2 x 48 B), for
+  each of the two GB/s columns. Example: 916 / 1,008 = 90.8%.
+- **% of torch** = torch time / variant time, so above 100% = faster than torch. Example:
+  3.4570 / 1.3106 = 263.8%, i.e. 2.64x faster. (Same definition as in the other operators.)
 
 ### Measured on
 
@@ -54,12 +70,12 @@ really moves** (column "B/elem").
 
 ### N = 100,000,000
 
-| Variant (file @ commit) | Change | B/elem | Time (ms) | GB/s | % of spec | % of torch |
+| Variant (file @ commit) | Change | B/elem | Time (ms) | Actual GB/s (% of spec) | Effective GB/s, 12 B/elem (% of spec) | % of torch |
 | --- | --- | --- | --- | --- | --- | --- |
-| `softmax_triton_two_kernel.py` @ `959defc` | first version: `torch.ones(N)` starting denominators | 20 | 2.1443 | 933 | 92.5% | 161.2% |
-| `softmax_triton_two_kernel.py` @ `5f196c2` | `FIRST_PASS` constexpr: first pass reads only the input | 12 | **1.3106** | 916 | 90.8% | **263.8%** |
-| torch: `max`, `exp`, `sum`, divide (LeetGPU's reference) | baseline | 24 | 3.4570 | 694 | 68.9% | 100% |
-| `y.copy_(x)` | reference: one copy | 8 | 0.8755 | 914 | 90.7% | |
+| `softmax_triton_two_kernel.py` @ `959defc` | first version: `torch.ones(N)` starting denominators | 20 | 2.1443 | 933 (92.5%) | 560 (55.5%) | 161.2% |
+| `softmax_triton_two_kernel.py` @ `5f196c2` | `FIRST_PASS` constexpr: first pass reads only the input | 12 | **1.3106** | 916 (90.8%) | **916 (90.8%)** | **263.8%** |
+| torch: `max`, `exp`, `sum`, divide (LeetGPU's reference) | baseline | 24 | 3.4570 | 694 (68.9%) | 347 (34.4%) | 100% |
+| `y.copy_(x)` | reference: one copy | 8 | 0.8755 | 914 (90.7%) | | |
 
 - **5 movements → 3.** Each movement is 4 B per element. Before: write the ones, read input + ones
   (stage 1, pass 1), read input + write output (stage 2) = 20 B. After: read input (stage 1), read
@@ -67,6 +83,12 @@ really moves** (column "B/elem").
 - **It now runs at copy speed:** stage 2 is one copy (0.8755 ms) and stage 1 is a read-only half
   copy (0.438 ms); together 1.313 ms, against 1.3106 ms measured. Both versions run at ~91-93% of
   spec, so the 1.64x speed-up comes entirely from moving fewer bytes.
+- **Why the first row's actual GB/s is *higher* although it is slower.** Both versions keep DRAM
+  at about its limit, so actual GB/s is about the same; the first one just spends 8 of its 20 bytes
+  per element on wasted traffic (writing the ones, then reading them back), so it takes longer. It is
+  even slightly higher because part of its time is the `torch.ones(N)` fill, and a write-only fill
+  runs faster than a copy (957 vs 914 GB/s measured). **Time decides which version is better**; to
+  compare on a bandwidth scale, use effective GB/s (560 → 916).
 - **Torch baseline:** `torch.softmax(x, dim=0)` on one 100M-long row takes 24.6 ms (49 GB/s, as if
   one block handled the whole row), so the baseline is LeetGPU's reference formula, which runs 4
   kernels and moves 24 B per element. The later stage-1 passes and the scalar loads are negligible.
