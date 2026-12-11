@@ -4,7 +4,8 @@ Lessons that apply across problems: compiling, shared memory, barriers, floating
 configuration, debugging, memory spaces, vectorized (`float4`) access and alignment, matrices as 1-D
 storage with a 2-D view (masks, warps loading a tile), branches vs predication (warp divergence), sizing the grid from occupancy (grid-stride loops, C++ scope rules). Lessons specific to one problem live next to its code, in
 `kernels/<op>/LEARNINGS_CUDA_CPP.md`. Triton counterpart: [`TRITON_GENERAL.md`](TRITON_GENERAL.md). Bank conflicts and coalescing:
-[`MEMORY_ACCESS_GENERAL.md`](MEMORY_ACCESS_GENERAL.md).
+[`MEMORY_ACCESS_GENERAL.md`](MEMORY_ACCESS_GENERAL.md). Warp shuffles (`__shfl_down_sync`, masks,
+two-stage block reduction): [`WARP_SHUFFLE_GENERAL.md`](WARP_SHUFFLE_GENERAL.md).
 
 Grouped by topic, not by date. Each entry says **when** it was added and **which kernel** it came
 from. Add new entries to the matching section, or start a new section. Build and run commands live
