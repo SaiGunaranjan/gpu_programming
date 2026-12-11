@@ -16,7 +16,8 @@ it taught about the GPU.
 | `conv1d` | [LeetGPU](https://leetgpu.com/challenges/1d-convolution) | written, not in repo yet | written, not in repo yet | todo | `20-1d-convolution-triton-vs-cuda-cpp-vs-torch` |
 | [`matrix_transpose`](matrix_transpose/) | [LeetGPU](https://leetgpu.com/challenges/matrix-transpose) | naive, smem, smem float4: done, timed | done, autotuned, timed | timed (in the Triton script) | merged |
 | `color_inversion` | [LeetGPU](https://leetgpu.com/challenges/color-inversion) | todo | written, not in repo yet | todo | `22-color-inversion-triton-vs-cuda-cpp-vs-torch` |
-| [`reduction`](reduction/) | [LeetGPU](https://leetgpu.com/challenges/reduction) | smem tree, smem atomic, warp shuffle (2 versions), grid-stride: done, timed | done (multi-pass `tl.sum`), timed, not optimal yet | timed (in the Triton script) | `29-reduction-triton-vs-cuda-cpp-vs-torch` |
+| [`reduction`](reduction/) | [LeetGPU](https://leetgpu.com/challenges/reduction) | smem tree, smem atomic, warp shuffle (2 versions), grid-stride: done, timed | done (multi-pass `tl.sum`), timed, not optimal yet | timed (in the Triton script) | merged |
+| [`softmax`](softmax/) | [LeetGPU](https://leetgpu.com/challenges/softmax) | todo | two kernels (multi-pass max + denominator, then normalize): correct, not timed | todo | `32-softmax-triton-vs-cuda-cpp-vs-torch` |
 
 Each operator is developed on its own branch and merged to `master` through a PR. Changes that
 affect every operator (this file, `.gitignore`, [`../learnings/`](../learnings/)) go to `master`
