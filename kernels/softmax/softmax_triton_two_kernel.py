@@ -30,6 +30,7 @@ FIRST_PASS: memory traffic per element, 20 B -> 12 B
 import torch
 import triton
 import triton.language as tl
+import numpy as np
 
 
 # Stage 2: each program normalizes BLOCK_SIZE elements with the global max and denominator
@@ -114,6 +115,32 @@ def solve(input: torch.Tensor, output: torch.Tensor, N: int):
 
 
 
+def torch_softmax_ref(input):
+    """LeetGPU's reference: max, exp, sum, divide (4 kernels, 24 B moved per element).
+    torch.softmax(input, dim=0) is not used as the baseline: on one long row it is ~20x slower
+    (24.6 ms at N = 100M, see README.md "Performance")."""
+    max_val = torch.max(input)
+    exp_x = torch.exp(input - max_val)
+    return exp_x / torch.sum(exp_x)
+
+
+def bench(fn, warmup_ms, reps_ms):
+    """Times fn with do_bench; returns (median, min, mean) in ms per call."""
+    rawtimes_ms = triton.testing.do_bench(fn, warmup=warmup_ms, rep=reps_ms, return_mode='all')
+    return np.median(rawtimes_ms), np.min(rawtimes_ms), np.mean(rawtimes_ms)
+
+
+def gb_per_s(num_bytes, ms):
+    """Bytes moved / seconds, in GB/s (decimal GB, like NVIDIA's spec sheets)."""
+    return num_bytes / (ms * 1e-3) / 1e9
+
+
+def print_row(name, times_ms, bw, copy_bw, peak_spec):
+    median_ms, min_ms, mean_ms = times_ms
+    print(f"{name:<16}: {median_ms*1e3:.1f} / {min_ms*1e3:.1f} / {mean_ms*1e3:.1f} us {bw:.1f} GB/s "
+          f"( {(bw/peak_spec)*100:.1f}% of spec, {(bw/copy_bw)*100:.1f}% of D2D copy)")
+
+
 if __name__ == '__main__':
 
     N = 100_000_000 # 500_000 is the leetgpu setting but fits into L2.
@@ -127,6 +154,30 @@ if __name__ == '__main__':
 
     triton.testing.assert_close(output, output_torch, atol = 1e-5, rtol = 1e-5)
     print("OK  manual    max abs diff =", (output.squeeze() - output_torch).abs().max().item())
+
+    warmup_ms = 100
+    reps_ms = 100
+
+    copy_dst = torch.empty_like(input)
+    copy_times = bench(lambda: copy_dst.copy_(input), warmup_ms, reps_ms)
+    manual_times = bench(lambda: solve(input, output, N), warmup_ms, reps_ms)
+    torch_times = bench(lambda: torch_softmax_ref(input), warmup_ms, reps_ms)
+
+    copy_bytes = 2.0 * N * input.element_size() # read input, write copy_dst
+    # Effective bandwidth: the minimum bytes a two-kernel softmax needs, the same for every row
+    # (stage 1 reads the input, stage 2 reads it again and writes the output). torch's 4 kernels
+    # really move 24 B per element; this counts only the 12 B the job needs (README.md "Performance").
+    kern_bytes = 3.0 * N * input.element_size()
+    peak_spec = 1008 # In GBps, RTX 4090: 10501 MHz x 2 (GDDR6X) x 48 B bus. Update when the pod's GPU changes
+
+    copy_bw = gb_per_s(copy_bytes, copy_times[0])     # medians
+    manual_bw = gb_per_s(kern_bytes, manual_times[0])
+    torch_bw = gb_per_s(kern_bytes, torch_times[0])
+
+    print(f"N={N}, warm-up {warmup_ms} ms, reps {reps_ms} ms (median / min / mean); GB/s = effective (12 B/elem)")
+    print_row("D2D copy", copy_times, copy_bw, copy_bw, peak_spec)
+    print_row("triton 1024", manual_times, manual_bw, copy_bw, peak_spec)
+    print_row("torch max/exp/..", torch_times, torch_bw, copy_bw, peak_spec)
 
 
     

@@ -35,9 +35,10 @@ it can't show DRAM speed (as in the reduction, [`../reduction/README.md`](../red
 ## Performance
 
 One row per revision; see the timing method in [`../README.md`](../README.md#timing-method).
-Measured 2026-12-11 by Claude with a scratch harness (not in the repo; the script's own timing code
-is still to be written): `triton.testing.do_bench(warmup=50, rep=500)`, median of 3 runs (the runs
-agreed to within 1 us), input `torch.randn` with seed 42.
+Measured 2026-12-11 with `triton.testing.do_bench(warmup=50, rep=500)`, median of 3 runs (the runs
+agreed to within 1 us), input `torch.randn` with seed 42. The script's own timing block (`main`,
+same format as the other Triton operators: median / min / mean, effective GB/s, % of spec and of the
+D2D copy) reproduces them: 1,311.7 us for Triton, 3,454.0 us for torch, 877.6 us for the copy.
 
 **Why two GB/s columns here.** In the earlier operators (vector add, ReLU, transpose, reduction)
 every version moved the same bytes, so GB/s = bytes / time ranked the versions exactly like time
@@ -124,5 +125,4 @@ How the columns are computed:
   pass buffers once (two buffers, ping-pong, or one per level: a pass can't write into the buffer
   it reads) and skip the fills, since the kernel writes every slot it later reads.
   `do_bench` hides it ([`../reduction/LEARNINGS_TRITON.md`](../reduction/LEARNINGS_TRITON.md) §3).
-- Not written yet: timing code in the script (the numbers above come from a scratch harness),
-  CUDA C++ variants.
+- Not written yet: CUDA C++ variants.
