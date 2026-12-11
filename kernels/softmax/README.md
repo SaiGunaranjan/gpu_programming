@@ -120,7 +120,7 @@ How the columns are computed:
   element passes if it is within `atol + rtol * |ref|`. At `main`'s N = 100M every output is below
   1.8e-6, so `atol` alone covers them all. `atol = 0` catches it. See
   [`LEARNINGS_TRITON.md`](LEARNINGS_TRITON.md) §2.
-- **Host overhead:** per call, 2 `torch.full` per pass (each launches a fill kernel) plus the
+- **Host overhead (deferred, user's decision 2026-12-11; revisit later):** per call, 2 `torch.full` per pass (each launches a fill kernel) plus the
   1-element `old_denom`, and 1 launch per pass plus the normalize kernel. Next step: allocate the
   pass buffers once (two buffers, ping-pong, or one per level: a pass can't write into the buffer
   it reads) and skip the fills, since the kernel writes every slot it later reads.
