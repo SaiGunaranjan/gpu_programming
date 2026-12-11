@@ -23,19 +23,73 @@ again and write output for the normalize pass).
 
 | File | Description | Status |
 | --- | --- | --- |
-| `softmax_triton_two_kernel.py` | Triton, two kernels. **Stage 1** (`softmax_denom_max_kernel`, run in passes): each program takes a `BLOCK_SIZE` (1024) slice of (max, denominator) pairs, finds the slice's max `m`, and rescales every denominator to it: `d = sum d_i * exp(m_i - m)`. It writes one (max, denominator) pair per program. `solve()` repeats passes until one pair is left (about log_1024(N) passes: 2 for N = 500,000). The first pass starts from (input[i], 1). **Stage 2** (`softmax_kernel`): `exp(x - max) / denom` per element. Correct vs a float64 reference at LeetGPU's tolerance for N = 1 ... 10M (checked 2026-12-11). The final pass reads the last `old_*` pair, so N = 1 (no passes) works. | correct, not timed |
+| `softmax_triton_two_kernel.py` | Triton, two kernels. **Stage 1** (`softmax_denom_max_kernel`, run in passes): each program takes a `BLOCK_SIZE` (1024) slice of (max, denominator) pairs, finds the slice's max `m`, and rescales every denominator to it: `d = sum d_i * exp(m_i - m)`. It writes one (max, denominator) pair per program. `solve()` repeats passes until one pair is left (about log_1024(N) passes: 2 for N = 500,000). The first pass (`FIRST_PASS: tl.constexpr` = True) treats every element as (input[i], 1) without loading any denominators, so it reads only the input (20 → 12 bytes moved per element; see "Performance"). **Stage 2** (`softmax_kernel`): `exp(x - max) / denom` per element. Correct vs a float64 reference at LeetGPU's tolerance for N = 1 ... 10M (checked 2026-12-11). The final pass reads the last `old_*` pair, so N = 1 (no passes) works. | correct, timed |
 
 ## Benchmark shape
 
-N = 500,000 floats (LeetGPU's): 2 MB in, 2 MB out. This **fits in the L2 cache** (72 MB on the
-RTX 4090), so back-to-back timings will show L2 speed, not DRAM speed, as in the reduction
-([`../reduction/README.md`](../reduction/README.md), "Benchmark shape"). To be decided: whether to
-time a larger N as well.
+**N = 100,000,000 floats** in `main` (400 MB in, 400 MB out), above LeetGPU's limit of 500,000 on
+purpose: LeetGPU's N = 500,000 is 2 MB, which **fits in the L2 cache** (72 MB on the RTX 4090), so
+it can't show DRAM speed (as in the reduction, [`../reduction/README.md`](../reduction/README.md),
+"Benchmark shape"). 500,000 is timed too, because it is what LeetGPU measures.
 
 ## Performance
 
-Not timed yet. When it is: one row per revision, with a "Measured on" block (see
-[`../README.md`](../README.md#timing-method)).
+One row per revision; see the timing method in [`../README.md`](../README.md#timing-method).
+Measured 2026-12-11 by Claude with a scratch harness (not in the repo; the script's own timing code
+is still to be written): `triton.testing.do_bench(warmup=50, rep=500)`, median of 3 runs (the runs
+agreed to within 1 us), input `torch.randn` with seed 42. **GB/s uses the bytes each variant
+really moves** (column "B/elem").
+
+### Measured on
+
+| | |
+| --- | --- |
+| GPU | NVIDIA GeForce RTX 4090, compute capability 8.9 (sm_89) |
+| SMs, L2 | 128 SMs, 72 MB L2 |
+| Memory | 24 GB GDDR6X, 384-bit bus, 10501 MHz |
+| Theoretical peak DRAM BW | 10501 MHz x 2 x 48 B = **1,008 GB/s** |
+| Practical peak (D2D copy) | `y.copy_(x)`, 100M floats: 0.8755 ms, **914 GB/s** (90.7% of spec) |
+| Software | driver 595.112.07, CUDA 12.8, torch 2.8.0+cu128, Triton 3.4.0 |
+| Launch config | BLOCK_SIZE 1024, 4 warps (default), both kernels |
+
+### N = 100,000,000
+
+| Variant (file @ commit) | Change | B/elem | Time (ms) | GB/s | % of spec | % of torch |
+| --- | --- | --- | --- | --- | --- | --- |
+| `softmax_triton_two_kernel.py` @ `959defc` | first version: `torch.ones(N)` starting denominators | 20 | 2.1443 | 933 | 92.5% | 161.2% |
+| `softmax_triton_two_kernel.py` @ uncommitted | `FIRST_PASS` constexpr: first pass reads only the input | 12 | **1.3106** | 916 | 90.8% | **263.8%** |
+| torch: `max`, `exp`, `sum`, divide (LeetGPU's reference) | baseline | 24 | 3.4570 | 694 | 68.9% | 100% |
+| `y.copy_(x)` | reference: one copy | 8 | 0.8755 | 914 | 90.7% | |
+
+- **5 movements → 3.** Each movement is 4 B per element. Before: write the ones, read input + ones
+  (stage 1, pass 1), read input + write output (stage 2) = 20 B. After: read input (stage 1), read
+  input + write output (stage 2) = 12 B, the minimum for two kernels.
+- **It now runs at copy speed:** stage 2 is one copy (0.8755 ms) and stage 1 is a read-only half
+  copy (0.438 ms); together 1.313 ms, against 1.3106 ms measured. Both versions run at ~91-93% of
+  spec, so the 1.64x speed-up comes entirely from moving fewer bytes.
+- **Torch baseline:** `torch.softmax(x, dim=0)` on one 100M-long row takes 24.6 ms (49 GB/s, as if
+  one block handled the whole row), so the baseline is LeetGPU's reference formula, which runs 4
+  kernels and moves 24 B per element. The later stage-1 passes and the scalar loads are negligible.
+- **An intermediate version** created the 1-element `old_denom` with `torch.tensor([1], device=
+  'cuda')`: 1.3783 ms here, and 8x slower at 500k (below). See
+  [`LEARNINGS_TRITON.md`](LEARNINGS_TRITON.md) §4.
+
+### N = 500,000 (LeetGPU's size; fits in L2)
+
+| Variant (file @ commit) | `do_bench` (ms) | back-to-back wall time per call (ms) |
+| --- | --- | --- |
+| `softmax_triton_two_kernel.py` @ `959defc` | 0.0205-0.0215 | 0.152 |
+| `softmax_triton_two_kernel.py` @ uncommitted | 0.0195-0.0205 | 0.148 |
+| (intermediate: `torch.tensor([1], device='cuda')`) | 0.1792 | 0.174 |
+| torch: `max`, `exp`, `sum`, divide | 0.0266 | 0.061 |
+| `y.copy_(x)` | 0.0113 | 0.009 |
+
+- At this size the bytes barely matter: the input is read from L2 in stage 2 (`do_bench` flushes L2
+  before each call, not between the kernels inside it), and the time is mostly launches.
+- **Wall time is host-bound** (~0.15 ms vs ~0.02 ms of GPU time): Python allocations (`torch.full`
+  per pass) and 3 launches per call. `do_bench` hides it
+  ([`../reduction/LEARNINGS_TRITON.md`](../reduction/LEARNINGS_TRITON.md) §3). That's the next
+  step (buffers allocated once, no fills).
 
 ## Open issues
 
@@ -43,9 +97,10 @@ Not timed yet. When it is: one row per revision, with a "Measured on" block (see
   element passes if it is within `atol + rtol * |ref|`. At `main`'s N = 100M every output is below
   1.8e-6, so `atol` alone covers them all. `atol = 0` catches it. See
   [`LEARNINGS_TRITON.md`](LEARNINGS_TRITON.md) §2.
-- **The first pass reads twice the data it needs.** `solve()` builds `torch.ones(N)` as the
-  starting denominators, so pass 1 reads 8 B per element instead of 4 (plus the 4 B write to fill
-  the ones). Every starting denominator is 1, so it is known without a load.
-- **Host overhead:** per call, 1 `torch.ones` + 2 `torch.full` per pass, and 3 kernel launches.
+- **Host overhead:** per call, 2 `torch.full` per pass (each launches a fill kernel) plus the
+  1-element `old_denom`, and 1 launch per pass plus the normalize kernel. Next step: allocate the
+  pass buffers once (two buffers, ping-pong, or one per level: a pass can't write into the buffer
+  it reads) and skip the fills, since the kernel writes every slot it later reads.
   `do_bench` hides it ([`../reduction/LEARNINGS_TRITON.md`](../reduction/LEARNINGS_TRITON.md) §3).
-- Not written yet: timing, torch baseline, CUDA C++ variants.
+- Not written yet: timing code in the script (the numbers above come from a scratch harness),
+  CUDA C++ variants.
