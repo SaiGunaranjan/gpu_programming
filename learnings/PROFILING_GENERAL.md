@@ -249,3 +249,25 @@ Vector add at 25M (details: [`kernels/vector_add/README.md`](../kernels/vector_a
 - **What does slow kernels down: `-G`** (device debug info). It turns off device optimization, so
   kernels run much slower. Use it only with a debugger (`cuda-gdb`). For source lines in sanitizer
   reports, use `-lineinfo` instead, which keeps the optimizations.
+
+## 12. Host-side calls that make the CPU wait for the GPU
+*(added 2026-12-11, from `kernels/softmax/softmax_triton_two_kernel.py`; details and measurements in
+[`kernels/softmax/LEARNINGS_TRITON.md`](../kernels/softmax/LEARNINGS_TRITON.md) §4)*
+
+- Normally the CPU **runs ahead**: it queues kernel launches while the GPU is still busy, so the GPU
+  always has the next kernel ready, and host overhead (Python, launch calls) overlaps with GPU work.
+- Some calls **make the CPU wait** until the GPU has finished everything queued before them. After
+  the wait the CPU has to queue the next launches one by one, and **the GPU sits idle** while it does.
+  Timers that measure GPU time (`do_bench`, CUDA events) then suddenly include that host time.
+  (It undoes what §6 relies on: during `do_bench`'s L2 flush, Python queues the whole call ahead.)
+- Calls that wait: creating a GPU tensor from CPU data (`torch.tensor([...], device='cuda')`,
+  `t.to('cuda')` / `t.cuda()` on a CPU tensor: a copy from ordinary, pageable CPU memory),
+  `.item()`, `.cpu()`, `print(t)` on a GPU tensor, `torch.cuda.synchronize()`.
+  Calls that don't: `torch.full`, `torch.ones`, `torch.zeros`, `torch.empty` with `device='cuda'`
+  (an allocation plus, except for `empty`, a fill kernel queued like any other launch).
+- Softmax example (RTX 4090, `do_bench`): the same kernels with a 1-element constant made by
+  `torch.tensor([1], device='cuda')` took 0.179 ms at N = 500k; with `torch.full((1,), 1,
+  device='cuda')` 0.0195 ms (**8x**). At N = 100M: 1.378 vs 1.311 ms. The shorter the GPU work, the
+  bigger the effect.
+- **Rule:** inside anything that is timed or called often (`solve()`), make constants on the GPU
+  (`torch.full` etc.), never from Python lists, and keep `.item()` / prints out of it.
