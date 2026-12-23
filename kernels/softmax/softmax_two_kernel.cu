@@ -15,7 +15,7 @@ Requirements:
 - BLOCK_SIZE % threadsPerBlock == 0 (all threads must run the same number of windows, or the
   __syncthreads() calls don't match up).
 
-TODO: size vals with dynamic shared memory, add timing.
+TODO: size vals with dynamic shared memory, add timing. In main: double reference, then a smaller atol.
 
 Bugs found while writing this, and what they taught: LEARNINGS_CUDA_CPP.md.
 Build and run: see kernels/README.md (Build and run section).
@@ -299,7 +299,7 @@ int main()
 
         abs_err = fabs(output_h[i] - (double)output_from_device[i]);
         tol = atol + rtol * fabs(output_h[i]);
-        if (abs_err > tol)
+        if ((abs_err > tol) || (isnan(abs_err))) // This check is needed since for NaN, both abs_err > tol, abs_err <= tol evaluate to False and the check will not count NaNs as mismatches
         {
             if (mismatches < max_print)
             {

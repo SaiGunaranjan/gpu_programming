@@ -127,10 +127,12 @@ How the columns are computed:
   it reads) and skip the fills, since the kernel writes every slot it later reads.
   `do_bench` hides it ([`../reduction/LEARNINGS_TRITON.md`](../reduction/LEARNINGS_TRITON.md) §3).
 - **`softmax_two_kernel.cu`:**
-  - **The check in `main` can still miss wrong results.** An all-NaN output passes (any comparison with NaN
-    is false), and so does an output that is 1% too big everywhere: the largest output is only about 4e-5
-    at N = 500,000, so `atol = 1e-5` is too loose. Compute the host reference in `double` before
-    tightening `atol`: the `float` host sum is off by 4e-4, more than `rtol`.
+  - **The check in `main` is still too loose (deferred, user's decision 2026-12-23; revisit once the
+    topic is clear).** NaN is now caught, but an output that is 1% too big everywhere passes: the largest
+    output is only about 4e-5 at N = 500,000, so `atol = 1e-5` hides it. To do, in this order: compute
+    the host reference in `double` (the `float` host sum is off by 4e-4, more than `rtol`), then lower
+    `atol`, and print with `%e`. Questions to work through first: "Topics to revisit" in
+    [`CUDA_CPP_GENERAL.md`](../../learnings/CUDA_CPP_GENERAL.md).
   - **Size the shared array `vals` from `threadsPerBlock`.** It is hardcoded to 256 floats, so
     `threadsPerBlock` can't go above 256. Use dynamic shared memory instead, with the size passed at
     launch ([`CUDA_CPP_GENERAL.md`](../../learnings/CUDA_CPP_GENERAL.md) §2.1, §2.4).

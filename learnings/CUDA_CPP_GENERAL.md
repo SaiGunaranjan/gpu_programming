@@ -20,6 +20,10 @@ in [`kernels/README.md`](../kernels/README.md); this file explains *why* the fla
   What do the `...Async` versions change?
 - [ ] **Float32 rounding error, and `atol` / `rtol`**: written out in
   [`kernels/reduction/LEARNINGS_CUDA_CPP.md`](../kernels/reduction/LEARNINGS_CUDA_CPP.md) §8.
+  Also for the check in `softmax_two_kernel.cu` (added 2026-12-23; background in §3.3): when does `atol`
+  decide the result, and when does `rtol`? How should `atol` compare with the size of the outputs? Why
+  does a `float` sum of 500,000 values drift by 4e-4? Why must the reference be `double` before `atol`
+  is lowered?
 - [ ] **Loop unrolling and "loads in flight"**: same file, §7.
 
 ---
