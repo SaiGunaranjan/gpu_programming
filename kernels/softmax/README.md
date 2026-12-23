@@ -24,6 +24,7 @@ again and write output for the normalize pass).
 | File | Description | Status |
 | --- | --- | --- |
 | `softmax_triton_two_kernel.py` | Triton, two kernels. **Stage 1** (`softmax_denom_max_kernel`, run in passes): each program takes a `BLOCK_SIZE` (1024) slice of (max, denominator) pairs, finds the slice's max `m`, and rescales every denominator to it: `d = sum d_i * exp(m_i - m)`. It writes one (max, denominator) pair per program. `solve()` repeats passes until one pair is left (about log_1024(N) passes: 2 for N = 500,000). The first pass (`FIRST_PASS: tl.constexpr` = True) treats every element as (input[i], 1) without loading any denominators, so it reads only the input (20 → 12 bytes moved per element; see "Performance"). **Stage 2** (`softmax_kernel`): `exp(x - max) / denom` per element. Correct vs a float64 reference at LeetGPU's tolerance for N = 1 ... 10M (checked 2026-12-11). The final pass reads the last `old_*` pair, so N = 1 (no passes) works. | correct, timed |
+| `softmax_two_kernel.cu` | CUDA C++, the same two stages. **Stage 1**: each block reduces 1024 (max, denominator) pairs in windows of 256, one element per thread: `__shfl_down_sync` inside each warp, then warp 0 combines the 8 per-warp results through shared memory, and the running denominator is rescaled whenever the max grows. `solve()` repeats passes until one pair is left; the first pass reads only the input, and always runs, so N = 1 works. **Stage 2**: `exp(x - max) / denom` per element. Correct vs a float64 reference at `rtol = 1e-5` for N = 1 ... 5,000,000 on five kinds of input (checked 2026-12-23, worst relative error 3.7e-6). See [`LEARNINGS_CUDA_CPP.md`](LEARNINGS_CUDA_CPP.md). | correct, not timed |
 
 ## Benchmark shape
 
@@ -125,4 +126,12 @@ How the columns are computed:
   pass buffers once (two buffers, ping-pong, or one per level: a pass can't write into the buffer
   it reads) and skip the fills, since the kernel writes every slot it later reads.
   `do_bench` hides it ([`../reduction/LEARNINGS_TRITON.md`](../reduction/LEARNINGS_TRITON.md) §3).
-- Not written yet: CUDA C++ variants.
+- **`softmax_two_kernel.cu`:**
+  - **The check in `main` reports a correct result as "incorrect"** for larger N (83 of 2000 elements at
+    N = 2000), because it compares floats with `!=`. It needs a tolerance
+    ([`LEARNINGS_CUDA_CPP.md`](LEARNINGS_CUDA_CPP.md) §9).
+  - Pass `old_max_val` / `old_denom` straight to `softmax_kernel`, and remove the syncs that `solve()`
+    doesn't need (§8).
+  - `threadsPerBlock` must be at most 256 and divide `BLOCK_SIZE`: `vals` is hardcoded to 256 floats, and
+    otherwise threads run different numbers of windows and the barriers don't match up.
+  - Not timed yet.

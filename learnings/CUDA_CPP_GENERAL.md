@@ -2,7 +2,7 @@
 
 Lessons that apply across problems: compiling, shared memory, barriers, floating point, launch
 configuration, debugging, memory spaces, vectorized (`float4`) access and alignment, matrices as 1-D
-storage with a 2-D view (masks, warps loading a tile), branches vs predication (warp divergence), sizing the grid from occupancy (grid-stride loops, C++ scope rules). Lessons specific to one problem live next to its code, in
+storage with a 2-D view (masks, warps loading a tile), branches vs predication (warp divergence), sizing the grid from occupancy (grid-stride loops, C++ scope rules), device pointers in host code (values vs pointers, `cudaMemset`, swapping buffers). Lessons specific to one problem live next to its code, in
 `kernels/<op>/LEARNINGS_CUDA_CPP.md`. Triton counterpart: [`TRITON_GENERAL.md`](TRITON_GENERAL.md). Bank conflicts and coalescing:
 [`MEMORY_ACCESS_GENERAL.md`](MEMORY_ACCESS_GENERAL.md). Warp shuffles (`__shfl_down_sync`, masks,
 two-stage block reduction): [`WARP_SHUFFLE_GENERAL.md`](WARP_SHUFFLE_GENERAL.md).
@@ -332,6 +332,18 @@ So the `cudaDeviceSynchronize()` in `solve()` (v1/v2) isn't needed for correct r
 the `cudaMemcpy` back to the host already waits. It's still useful for timing and for checking
 errors. Without a sync, a timer measures only how long it took to *queue* the launch, and a crash
 inside the kernel is reported at some later API call.
+
+*Added 2026-12-23, from `kernels/softmax/softmax_two_kernel.cu`, which launches a kernel in a loop:*
+
+- **A chain of kernels and device→device copies needs no sync between the steps**, because they share
+  a stream. Removing both syncs from the softmax `solve()` (inside the pass loop and before the final
+  kernel) left all 56 test cases correct.
+- **The CPU can keep working while the GPU runs.** Updating `num_ele` or `blocksPerGrid` for the next
+  pass is safe, because kernel arguments are captured at launch: changing the variable afterwards
+  doesn't affect a kernel that is already queued.
+- **The question to ask:** does the CPU need a GPU *result*, or need to know the GPU has *finished*?
+  If neither, no sync.
+- This holds for **one stream**. Work on different streams has no guaranteed order.
 
 
 ### 4.3 `blockDim` = threads per block, never outputs per block
@@ -1012,3 +1024,79 @@ kernel, `input[block_start + i]`) skips elements, reads past the end of the arra
 warp's read off its 128-byte boundary (5 sectors instead of 4). In the reduction this gave an error
 of 22,000 instead of ~3, and a ~4% slowdown. `compute-sanitizer --tool memcheck` catches the
 out-of-bounds part.
+
+---
+
+## 12. Device pointers in host code
+*Added 2026-12-23, from `solve()` in [`kernels/softmax/softmax_two_kernel.cu`](../kernels/softmax/softmax_two_kernel.cu).
+The behaviour below was checked with small test programs.*
+
+`solve()` runs on the **CPU**. A pointer from `cudaMalloc` is a variable on the CPU that holds a **GPU
+address**. The CPU can store it, copy it, swap it and pass it to a kernel, but it can't read or write
+the data behind it.
+
+### 12.1 The CPU can't read `d_ptr[0]`
+
+```cpp
+float max_val = old_max_val[0];     // in solve(): segmentation fault
+```
+
+It compiles, because to the compiler it is an ordinary `float*`. To get the value on the CPU, use
+`cudaMemcpy(&max_val, old_max_val, sizeof(float), cudaMemcpyDeviceToHost)`.
+
+**First ask whether the CPU needs the value at all.** If only the next kernel uses it, pass the pointer
+and let the kernel read `ptr[0]`.
+
+### 12.2 Passing a value or a pointer to a kernel
+
+| | `kernel(..., float max_val)` | `kernel(..., const float* max_val)` |
+|---|---|---|
+| use it when | the CPU already knows the value (`N`, a flag) | the value was **computed on the GPU** |
+| cost for a GPU-computed value | copy to the CPU first, and the CPU **waits** for the GPU | none: no copy, no wait |
+| inside the kernel | `max_val` | `max_val[0]`, a small global read |
+
+### 12.3 `cudaMemset` sets bytes, so it can't write `1.0f`
+
+It repeats **one byte** over the whole buffer:
+
+| byte | as a `float` |
+|---|---|
+| `0x00` | `0.0f` |
+| `0x01` | 2.4e-38, **not** 1 |
+| `0xFF` | NaN |
+
+A float is `(-1)^sign x 1.fraction x 2^(exponent - 127)`. For 1.0 = 1.0 x 2^0:
+
+```
+sign  exponent (127)   fraction
+ 0     01111111        00000000000000000000000
+0011 1111 1000 0000 0000 0000 0000 0000   ->  3F 80 00 00
+```
+
+The four bytes differ, so no single repeated byte can produce it. (The *integer* 1 is `00 00 00 01`.)
+
+- **`0xFF` is a useful debug fill:** a slot that the kernel forgot to write shows up as NaN. The same
+  bits are 2^32 - 1 as an `unsigned int`, but NaN as a `float`.
+- To fill a buffer with `1.0f`, copy it from the CPU or write it in a kernel.
+
+### 12.4 Multi-pass kernels: swap the pointers instead of copying (ping-pong)
+
+When each pass reads `old` and writes `new`, the result has to become the next pass's input. Copying it
+back works. Swapping the two pointers does the same without moving any data:
+
+```cpp
+std::swap(old_buf, new_buf);        // #include <utility>; exchanges two addresses on the CPU
+```
+
+| | reads (`old`) | writes (`new`) | after the swap, `old` is |
+|---|---|---|---|
+| pass 1 | A | B | B, pass 1's result |
+| pass 2 | B | A | A, pass 2's result |
+
+- **Swap after every pass, including the last.** Right after a pass the result is in `new`. It is in
+  `old` only after the swap. Skip the last swap and the next kernel gets the previous pass's data.
+- **Pass 2 writes into buffer A**, so A must not be the caller's `input`. Give the loop its own copy.
+- **Each buffer must be big enough for whatever is written into it.** In a reduction every pass writes
+  less than the one before, so this holds automatically.
+- **Compare Python:** `old = new` also only re-points a name. The difference is that C++ doesn't free
+  the old buffer: if you overwrite its only pointer, it leaks. A swap keeps both pointers.

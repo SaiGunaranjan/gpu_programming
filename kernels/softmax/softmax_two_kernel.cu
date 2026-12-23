@@ -1,0 +1,318 @@
+/*
+Softmax, two kernels: output[i] = exp(input[i] - max) / sum_j exp(input[j] - max).
+
+Stage 1 (softmax_denom_max_kernel, run in passes): reduces the array to one (max, denominator) pair.
+Each block takes BLOCK_SIZE pairs and writes one. It walks through them in windows of blockDim.x
+elements, one per thread. In each window, every warp reduces its 32 values with __shfl_down_sync, and
+then warp 0 combines the per-warp results. When the max grows, the denominator so far is rescaled by
+exp(old_max - new_max), so one reduction finds both values. solve() repeats passes until one pair is left.
+
+Stage 2 (softmax_kernel): exp(x - max) / denominator for every element.
+
+Requirements:
+- threadsPerBlock % 32 == 0 (the shuffles use a full mask, so every warp needs 32 lanes).
+- threadsPerBlock <= 256 (the size of the shared array vals).
+- BLOCK_SIZE % threadsPerBlock == 0 (all threads must run the same number of windows, or the
+  __syncthreads() calls don't match up).
+
+TODO: pass old_max_val / old_denom straight to softmax_kernel, remove the syncs solve() doesn't need,
+compare with a tolerance in main, add timing.
+
+Bugs found while writing this, and what they taught: LEARNINGS_CUDA_CPP.md.
+Build and run: see kernels/README.md (Build and run section).
+*/
+
+#include <cuda_runtime.h>
+#include <math.h>
+#include <cmath>
+#include <vector>
+using namespace std;
+#include <cstdio>
+
+// Stage 2. max_val and denom are pointers because the values were computed on the GPU: passing them as
+// plain floats would mean copying them to the CPU first, and waiting for the GPU.
+template<int BLOCK_SIZE>
+__global__ void softmax_kernel(const float* input, float* output, int N, float* max_val, float* denom)
+{
+    int tid = threadIdx.x;
+    int block_start = blockIdx.x * BLOCK_SIZE;
+    for (int i = tid; i < BLOCK_SIZE; i += blockDim.x)
+    {
+        int global_ind = block_start + i;
+        if (global_ind < N) output[global_ind] = __expf(input[global_ind] - max_val[0]) / denom[0];
+    }
+}
+
+// Stage 1. Reduces each block's BLOCK_SIZE (max, denominator) pairs to one pair.
+// FIRST_PASS: every element is the pair (input[i], 1), so old_denom isn't read.
+template<int BLOCK_SIZE>
+__global__ void softmax_denom_max_kernel(float* old_max_val, float* old_denom, float*  new_max_val, float* new_denom, int num_ele, bool FIRST_PASS)
+{
+    int local_tid = threadIdx.x;
+    int block_start = blockIdx.x * BLOCK_SIZE;
+    int num_warps = blockDim.x / 32;
+
+    // Running pair for the windows done so far. Every thread has a copy, but only thread 0 uses it.
+    float old_max = -INFINITY;
+    float old_denom_sum = 0.0f;
+    __shared__ float new_max;
+    __shared__ float new_denom_sum;
+
+    // TODO: size vals with dynamic shared memory instead of hardcoding 256
+    __shared__ float vals[256];          // this window's values, used for the max and again for the denominator
+    __shared__ float warp_max[32];       // one per warp; a block has at most 1024 / 32 = 32 warps
+    __shared__ float warp_denom_sum[32];
+
+    for (int i = local_tid; i < BLOCK_SIZE; i += blockDim.x)
+    {
+        int global_idx =  block_start + i;
+
+        // Only the loads are guarded. Threads past the end still take part in the shuffles and barriers
+        // below, with values that can't change the result (-INFINITY for the max, 0 for the sum).
+        if (global_idx < num_ele)
+            vals[i % blockDim.x] = old_max_val[global_idx];
+        else
+            vals[i % blockDim.x] = -INFINITY;
+
+        // No barrier needed: each thread reads back the slot it wrote itself
+        float reg_val = vals[i % blockDim.x];
+
+        int stride = 32/2;
+
+        // Max within each warp
+        while (stride > 0)
+        {
+            reg_val = fmaxf(reg_val, __shfl_down_sync(0xffffffff, reg_val, stride));
+            stride /= 2;
+        }
+
+        int lane_id = i % 32;
+        int warp_id = (i % blockDim.x) / 32;
+
+        if (lane_id == 0) warp_max[warp_id] = reg_val;
+
+        __syncthreads();
+        // Lane 0 of every warp must have written warp_max before warp 0 reads it
+
+        // Max across warps (warp 0 only)
+        if (warp_id == 0)
+        {
+            float max_across_warps = lane_id < num_warps ? warp_max[lane_id] : -INFINITY;
+            stride = 32/2;
+
+            while (stride > 0)
+            {
+                max_across_warps = fmaxf(max_across_warps, __shfl_down_sync(0xffffffff, max_across_warps, stride));
+                stride /= 2;
+            }
+
+            if (lane_id == 0) new_max = fmaxf(max_across_warps, old_max);
+
+        }
+
+        __syncthreads();
+        // Warp 0 must have written new_max before every warp reads it
+
+        // Rescale each element's denominator to the new max
+        float reg_denom_corr;
+        if (FIRST_PASS)
+        {
+            reg_denom_corr =  __expf(vals[i % blockDim.x] - new_max);
+        }
+        else
+        {
+            float reg_denom;
+            if (global_idx < num_ele)
+                reg_denom = old_denom[global_idx];
+            else
+                reg_denom = 0.0f;
+
+            reg_denom_corr = reg_denom * __expf(vals[i % blockDim.x] - new_max);
+        }
+
+        // Sum within each warp
+        stride = 32/2;
+        while (stride > 0)
+        {
+            reg_denom_corr += __shfl_down_sync(0xffffffff, reg_denom_corr, stride);
+            stride /= 2;
+        }
+
+        if (lane_id == 0) warp_denom_sum[warp_id] = reg_denom_corr;
+
+        __syncthreads();
+        // Lane 0 of every warp must have written warp_denom_sum before warp 0 reads it
+
+        // Sum across warps (warp 0 only)
+        if (warp_id == 0)
+        {
+            float denom_sum_across_warps;
+            denom_sum_across_warps = lane_id < num_warps ? warp_denom_sum[lane_id] : 0.0f;
+
+            stride = 32/2;
+            while (stride > 0)
+            {
+                denom_sum_across_warps += __shfl_down_sync(0xffffffff, denom_sum_across_warps, stride);
+                stride /= 2;
+            }
+
+            // Combine this window with the windows before it, then carry the pair to the next window
+            if (lane_id == 0)
+            {
+                new_denom_sum = old_denom_sum * __expf(old_max - new_max) + denom_sum_across_warps;
+
+                old_max = new_max;
+                old_denom_sum = new_denom_sum;
+            }
+        }
+    }
+
+    // One pair per block
+    if (local_tid == 0)
+    {
+        new_max_val[blockIdx.x] = old_max;
+        new_denom[blockIdx.x] = old_denom_sum;
+    }
+
+}
+
+extern "C" void solve(const float* input, float* output, int N)
+{
+
+    float* max_val_d;
+    float* denom_d;
+
+    cudaMalloc(&max_val_d, sizeof(float));
+    cudaMalloc(&denom_d, sizeof(float));
+
+    int threadsPerBlock = 256;
+    const int BLOCK_SIZE = 1024;
+
+    // Working buffers for the passes. old_max_val starts as a copy of input, because the passes overwrite
+    // it and softmax_kernel still needs the input. old_denom is first written after pass 1.
+    float* old_max_val;
+    size_t old_max_bytes = N * sizeof(float);
+    cudaMalloc(&old_max_val, old_max_bytes);
+    cudaMemcpy(old_max_val, input, old_max_bytes, cudaMemcpyDeviceToDevice);
+
+    float* old_denom;
+    size_t old_denom_bytes = N * sizeof(float);
+    cudaMalloc(&old_denom, old_denom_bytes);
+
+    float* new_max_val;
+    float* new_denom;
+    bool FIRST_PASS = true;
+
+    int num_ele = N;
+    int blocksPerGrid = (num_ele + BLOCK_SIZE - 1) / BLOCK_SIZE;
+
+    size_t new_max_val_bytes = blocksPerGrid * sizeof(float);
+
+    cudaMalloc(&new_max_val, new_max_val_bytes);
+    cudaMalloc(&new_denom, new_max_val_bytes);
+
+    while ((num_ele > 1) || (FIRST_PASS)) // FIRST_PASS: run at least once, so N = 1 works
+    {
+
+        // 0xFF bytes are NaN as floats, so a slot the kernel misses is easy to spot
+        cudaMemset(new_max_val, 0xFF, new_max_val_bytes);
+        cudaMemset(new_denom, 0xFF, new_max_val_bytes);
+
+        softmax_denom_max_kernel<BLOCK_SIZE><<<blocksPerGrid, threadsPerBlock>>>(old_max_val, old_denom, new_max_val, new_denom, num_ele, FIRST_PASS);
+
+        cudaDeviceSynchronize();
+
+        // This pass's output is the next pass's input
+        cudaMemcpy(old_max_val, new_max_val, new_max_val_bytes, cudaMemcpyDeviceToDevice);
+        cudaMemcpy(old_denom, new_denom, new_max_val_bytes, cudaMemcpyDeviceToDevice);
+
+        num_ele = blocksPerGrid;
+        blocksPerGrid = (num_ele + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        new_max_val_bytes = blocksPerGrid * sizeof(float);
+
+        if (FIRST_PASS) FIRST_PASS = false;
+
+    }
+    cudaDeviceSynchronize();
+
+    // The final pair is in element 0
+    cudaMemcpy(max_val_d, old_max_val, sizeof(float), cudaMemcpyDeviceToDevice);
+    cudaMemcpy(denom_d, old_denom, sizeof(float), cudaMemcpyDeviceToDevice);
+
+    blocksPerGrid = (N + BLOCK_SIZE - 1) / BLOCK_SIZE;
+    softmax_kernel<BLOCK_SIZE><<<blocksPerGrid, threadsPerBlock>>>(input, output, N, max_val_d, denom_d);
+    cudaDeviceSynchronize();
+
+    cudaFree(old_max_val);
+    cudaFree(old_denom);
+    cudaFree(new_max_val);
+    cudaFree(new_denom);
+    cudaFree(max_val_d);
+    cudaFree(denom_d);
+
+}
+
+int main()
+{
+
+    int N = 2000; // LeetGPU measures performance at N = 500,000
+    size_t input_bytes = N * sizeof(float);
+
+    vector<float> input_h(N);
+    vector<float> output_h(N);
+    vector<float> output_from_device(N);
+
+    for (int i = 0; i < N; i++)
+    {
+        input_h[i] = i+1;
+    }
+
+    float max_val_h = static_cast<float>(N); // the input is 1..N
+    float denom_h = 0.0f;
+
+    for (int i = 0; i < N; i++)
+    {
+        denom_h += exp(input_h[i] - max_val_h);
+    }
+
+    for (int i = 0; i < N; i++)
+    {
+        output_h[i] = (exp(input_h[i] - max_val_h)) / denom_h;
+    }
+
+    float* input_d;
+    float* output_d;
+
+    cudaMalloc(&input_d, input_bytes);
+    cudaMalloc(&output_d, input_bytes);
+
+    cudaMemcpy(input_d, input_h.data(), input_bytes, cudaMemcpyHostToDevice);
+
+    solve(input_d, output_d, N);
+
+    cudaMemcpy(output_from_device.data(), output_d, input_bytes, cudaMemcpyDeviceToHost);
+
+    long long mismatches = 0;
+    const int max_print = 5;
+    for (int i=0; i<N; i++)
+    {
+
+        // TODO: use a tolerance. CPU exp and GPU __expf differ in the last bits, so != fails for larger N
+        if (output_h[i] != output_from_device[i])
+        {
+            if (mismatches < max_print)
+            {
+                printf("Mismatch at output[%d]: expected %f, got %f\n",
+                        i, output_h[i], output_from_device[i]);
+            }
+            mismatches++;
+        }
+
+    }
+    if (mismatches == 0) printf("Softmax correct\n");
+    else                 printf("Softmax incorrect: %lld of %lld elements differ\n", mismatches, (long long)N);
+
+    cudaFree(input_d);
+    cudaFree(output_d);
+
+}
