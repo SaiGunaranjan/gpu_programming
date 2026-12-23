@@ -217,6 +217,55 @@ FMA:     acc = round(acc + a*b)                    // 1 rounding  (what nvcc emi
 - Different summation order (e.g. parallel reductions) is the other main reason GPU and CPU
   results don't match bit for bit.
 
+### 3.3 Writing the check in `main`: types, casts and what it can miss
+*Added 2026-12-23, from the tolerance check in `kernels/softmax/softmax_two_kernel.cu`*
+
+```cpp
+double abs_err = fabs(output_h[i] - (double)output_from_device[i]);
+double tol     = atol + rtol * fabs(output_h[i]);
+if (abs_err > tol) mismatches++;
+```
+
+**Which types?**
+- **Mismatch counter:** `int` is enough when `N` is an `int`, because the count can't exceed `N`. `long long`
+  is only a safe habit for bigger counts. The `printf` format must match: `%d` for `int`, `%lld` for
+  `long long`.
+- **`atol`, `rtol`, `abs_err`, `tol`:** `float` would mostly work, since 1e-5 is about 100x coarser than
+  float rounding. `double` adds almost no rounding error of its own, and it's needed once the reference
+  is `double`.
+
+**One cast is enough.** When one side of a `-` is `double`, C++ converts the other side too.
+
+**A cast can't bring back lost precision, so compute the reference in `double`.** Casting a `float` result
+to `double` keeps its error. Relative error of a softmax denominator summed one element at a time in
+`float` on the host (random inputs in (-10, 10)):
+
+| N | relative error |
+|---|---|
+| 2,000 | 1e-6 |
+| 500,000 | **4e-4**, 40x larger than `rtol = 1e-5` |
+| 100,000,000 | **7e-2** |
+
+At those sizes the reference is less accurate than the kernel it is checking. Declare the sum as `double`,
+and do each step in `double` too: `denom_h += exp((double)input_h[i] - max_val_h);`
+
+**`(double)x` and `static_cast<double>(x)` do the same conversion.** `static_cast` is the safer C++ style:
+it's easy to search for, and it rejects dangerous conversions that `(type)x` silently allows.
+
+**Check that the check can fail.** Give it bad outputs on purpose. Elements flagged, with softmax on random
+inputs and `atol = rtol = 1e-5`:
+
+| bad output | N = 2,000 | N = 500,000 | N = 100M |
+|---|---|---|---|
+| all zeros | 664 | 34,674 (7%) | **0: passes** |
+| all NaN | **0: passes** | **0: passes** | **0: passes** |
+
+- **NaN passes** because every comparison with NaN is false, including `abs_err > tol`. Write it as
+  `if (!(abs_err <= tol))`, or test `isnan` as well.
+- **Zeros pass** when `atol` is larger than the outputs. Choose `atol` well below the values being checked.
+  With `atol = 1e-37`, every zero was caught. Exactly 0 can be too strict: values below about 1e-38 are
+  subnormal, and a float can't store them to full precision.
+
 ---
 
 ## 4. Launch configuration

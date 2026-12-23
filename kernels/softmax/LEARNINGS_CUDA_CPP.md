@@ -298,5 +298,9 @@ kernel was right. The check in `main` had two problems, and fixing it can add a 
 3. **A large `atol` accepts anything.** Softmax outputs get tiny as N grows, so `atol = 1e-5` can pass
    an all-zero output. Rely on `rtol`. See [`LEARNINGS_TRITON.md`](LEARNINGS_TRITON.md) §2.
 
+`main` now uses a tolerance and reports "Softmax correct". Which types to use, why the reference should be
+computed in `double`, and which wrong outputs this check still lets through (all NaN, and zeros at large N):
+[`CUDA_CPP_GENERAL.md`](../../learnings/CUDA_CPP_GENERAL.md) §3.3.
+
 **Result** (2026-12-23, NVIDIA L4), against a `double` reference: all 56 cases correct at `rtol = 1e-5`,
 for N = 1 to 5,000,000 on five kinds of input, plus LeetGPU's `[1000, 1, 2, 3]`. Worst relative error 3.7e-6.

@@ -15,7 +15,7 @@ Requirements:
 - BLOCK_SIZE % threadsPerBlock == 0 (all threads must run the same number of windows, or the
   __syncthreads() calls don't match up).
 
-TODO: compare with a tolerance in main, size vals with dynamic shared memory, add timing.
+TODO: size vals with dynamic shared memory, add timing.
 
 Bugs found while writing this, and what they taught: LEARNINGS_CUDA_CPP.md.
 Build and run: see kernels/README.md (Build and run section).
@@ -27,6 +27,8 @@ Build and run: see kernels/README.md (Build and run section).
 #include <vector>
 using namespace std;
 #include <cstdio>
+#include <random>
+#include <algorithm> // required for std::max_element
 
 // Stage 2. max_val and denom are pointers because the values were computed on the GPU: passing them as
 // plain floats would mean copying them to the CPU first, and waiting for the GPU.
@@ -246,19 +248,23 @@ extern "C" void solve(const float* input, float* output, int N)
 int main()
 {
 
-    int N = 2000; // LeetGPU measures performance at N = 500,000
+    int N = 500'000; // LeetGPU measures performance at N = 500,000
     size_t input_bytes = N * sizeof(float);
 
     vector<float> input_h(N);
     vector<float> output_h(N);
     vector<float> output_from_device(N);
 
+    // random_device rd;
+    mt19937 gen(42);
+    uniform_real_distribution<float> dis(-10.0f, 10.0f);
+
     for (int i = 0; i < N; i++)
     {
-        input_h[i] = i+1;
+        input_h[i] = dis(gen);
     }
 
-    float max_val_h = static_cast<float>(N); // the input is 1..N
+    float max_val_h = *max_element(input_h.begin(), input_h.end()); // max_element returns an iterator/pointer and hence we need to dereference it to get the value
     float denom_h = 0.0f;
 
     for (int i = 0; i < N; i++)
@@ -283,13 +289,17 @@ int main()
 
     cudaMemcpy(output_from_device.data(), output_d, input_bytes, cudaMemcpyDeviceToHost);
 
-    long long mismatches = 0;
+    int mismatches = 0;
     const int max_print = 5;
+    double atol = 1e-5, rtol = 1e-5; // leetgpu uses atol = rtol = 1e-5?
+    double abs_err;
+    double tol;
     for (int i=0; i<N; i++)
     {
 
-        // TODO: use a tolerance. CPU exp and GPU __expf differ in the last bits, so != fails for larger N
-        if (output_h[i] != output_from_device[i])
+        abs_err = fabs(output_h[i] - (double)output_from_device[i]);
+        tol = atol + rtol * fabs(output_h[i]);
+        if (abs_err > tol)
         {
             if (mismatches < max_print)
             {
@@ -301,7 +311,7 @@ int main()
 
     }
     if (mismatches == 0) printf("Softmax correct\n");
-    else                 printf("Softmax incorrect: %lld of %lld elements differ\n", mismatches, (long long)N);
+    else                 printf("Softmax incorrect: %d of %d elements differ\n", mismatches, N);
 
     cudaFree(input_d);
     cudaFree(output_d);
