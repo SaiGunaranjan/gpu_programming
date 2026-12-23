@@ -15,8 +15,7 @@ Requirements:
 - BLOCK_SIZE % threadsPerBlock == 0 (all threads must run the same number of windows, or the
   __syncthreads() calls don't match up).
 
-TODO: pass old_max_val / old_denom straight to softmax_kernel, remove the syncs solve() doesn't need,
-compare with a tolerance in main, add timing.
+TODO: compare with a tolerance in main, size vals with dynamic shared memory, add timing.
 
 Bugs found while writing this, and what they taught: LEARNINGS_CUDA_CPP.md.
 Build and run: see kernels/README.md (Build and run section).
@@ -178,13 +177,6 @@ __global__ void softmax_denom_max_kernel(float* old_max_val, float* old_denom, f
 
 extern "C" void solve(const float* input, float* output, int N)
 {
-
-    float* max_val_d;
-    float* denom_d;
-
-    cudaMalloc(&max_val_d, sizeof(float));
-    cudaMalloc(&denom_d, sizeof(float));
-
     int threadsPerBlock = 256;
     const int BLOCK_SIZE = 1024;
 
@@ -220,7 +212,8 @@ extern "C" void solve(const float* input, float* output, int N)
 
         softmax_denom_max_kernel<BLOCK_SIZE><<<blocksPerGrid, threadsPerBlock>>>(old_max_val, old_denom, new_max_val, new_denom, num_ele, FIRST_PASS);
 
-        cudaDeviceSynchronize();
+        // No cudaDeviceSynchronize() needed: the kernel, the copies below and the next launch are on the same
+        // stream, so they run in order, and the CPU doesn't use any GPU result here.
 
         // This pass's output is the next pass's input
         cudaMemcpy(old_max_val, new_max_val, new_max_val_bytes, cudaMemcpyDeviceToDevice);
@@ -233,22 +226,20 @@ extern "C" void solve(const float* input, float* output, int N)
         if (FIRST_PASS) FIRST_PASS = false;
 
     }
-    cudaDeviceSynchronize();
 
-    // The final pair is in element 0
-    cudaMemcpy(max_val_d, old_max_val, sizeof(float), cudaMemcpyDeviceToDevice);
-    cudaMemcpy(denom_d, old_denom, sizeof(float), cudaMemcpyDeviceToDevice);
-
+    // The passes leave the final max in old_max_val[0] and the final denominator in old_denom[0], already in
+    // GPU memory. softmax_kernel reads only element 0, so we pass these buffers directly:
+    // - no separate 1-float buffers and no extra copies;
+    // - no copy to the CPU, which would have to wait for the GPU. (solve() runs on the CPU, so it can't
+    //   read old_max_val[0] itself: that is a GPU address.)
     blocksPerGrid = (N + BLOCK_SIZE - 1) / BLOCK_SIZE;
-    softmax_kernel<BLOCK_SIZE><<<blocksPerGrid, threadsPerBlock>>>(input, output, N, max_val_d, denom_d);
+    softmax_kernel<BLOCK_SIZE><<<blocksPerGrid, threadsPerBlock>>>(input, output, N, old_max_val, old_denom);
     cudaDeviceSynchronize();
 
     cudaFree(old_max_val);
     cudaFree(old_denom);
     cudaFree(new_max_val);
     cudaFree(new_denom);
-    cudaFree(max_val_d);
-    cudaFree(denom_d);
 
 }
 

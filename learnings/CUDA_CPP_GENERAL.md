@@ -13,6 +13,14 @@ in [`kernels/README.md`](../kernels/README.md); this file explains *why* the fla
 
 **Topics to revisit**
 - [ ] §4.1b, "guard each access, no `return`".
+- [ ] **CUDA streams: what "on the same stream" means** (§4.2; added 2026-12-23, from
+  `softmax_two_kernel.cu`). Questions to work through: what is a stream, and what is the default stream?
+  Which calls go into a stream (launches, `cudaMemcpy`, `cudaMemset`) and which don't (`cudaMalloc`,
+  `cudaFree`)? What happens with two streams, and how do you make one wait for the other?
+  What do the `...Async` versions change?
+- [ ] **Float32 rounding error, and `atol` / `rtol`**: written out in
+  [`kernels/reduction/LEARNINGS_CUDA_CPP.md`](../kernels/reduction/LEARNINGS_CUDA_CPP.md) §8.
+- [ ] **Loop unrolling and "loads in flight"**: same file, §7.
 
 ---
 
@@ -344,6 +352,13 @@ inside the kernel is reported at some later API call.
 - **The question to ask:** does the CPU need a GPU *result*, or need to know the GPU has *finished*?
   If neither, no sync.
 - This holds for **one stream**. Work on different streams has no guaranteed order.
+- **`cudaFree` isn't a kernel and isn't queued in a stream.** It's a CPU call that acts when it is called.
+  It's still safe right after a launch, because for `cudaMalloc` memory it waits for the GPU first.
+  Measured with a 218 ms kernel (NVIDIA L4): `cudaFree` right after the launch returned after 218 ms, even
+  for a buffer the kernel didn't use. The CUDA docs only say it "**may** perform implicit
+  synchronization", so don't use it as your sync. `cudaFreeAsync` (for `cudaMallocAsync` memory) is
+  the version that is queued in a stream: it returned in 0.03 ms.
+- **So a `cudaFree` inside a timed function hides a sync.** Allocate and free outside the timed part.
 
 
 ### 4.3 `blockDim` = threads per block, never outputs per block

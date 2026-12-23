@@ -275,8 +275,7 @@ softmax_kernel<BLOCK_SIZE><<<blocksPerGrid, threadsPerBlock>>>(input, output, N,
 
 That removes two `cudaMalloc`, two `cudaMemcpy` and two `cudaFree` calls, and the
 `cudaDeviceSynchronize()` before the copies. The sync inside the pass loop isn't needed either ([`CUDA_CPP_GENERAL.md`](../../learnings/CUDA_CPP_GENERAL.md)
-§4.2). Checked in a test copy: still correct on all 56 cases. `softmax_two_kernel.cu` doesn't have these
-changes yet (see "Open issues" in [`README.md`](README.md)).
+§4.2). Checked in a test copy: still correct on all 56 cases. `softmax_two_kernel.cu` now does all of this.
 
 **Alternatives that were considered:**
 - `max_val_d = old_max_val[0]` in `solve()`: the CPU can't read a GPU address, so it crashes (general §12.1).

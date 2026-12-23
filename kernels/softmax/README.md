@@ -130,8 +130,9 @@ How the columns are computed:
   - **The check in `main` reports a correct result as "incorrect"** for larger N (83 of 2000 elements at
     N = 2000), because it compares floats with `!=`. It needs a tolerance
     ([`LEARNINGS_CUDA_CPP.md`](LEARNINGS_CUDA_CPP.md) §9).
-  - Pass `old_max_val` / `old_denom` straight to `softmax_kernel`, and remove the syncs that `solve()`
-    doesn't need (§8).
-  - `threadsPerBlock` must be at most 256 and divide `BLOCK_SIZE`: `vals` is hardcoded to 256 floats, and
-    otherwise threads run different numbers of windows and the barriers don't match up.
+  - **Size the shared array `vals` from `threadsPerBlock`.** It is hardcoded to 256 floats, so
+    `threadsPerBlock` can't go above 256. Use dynamic shared memory instead, with the size passed at
+    launch ([`CUDA_CPP_GENERAL.md`](../../learnings/CUDA_CPP_GENERAL.md) §2.1, §2.4).
+  - `threadsPerBlock` must divide `BLOCK_SIZE`: otherwise threads run different numbers of windows and
+    the barriers don't match up.
   - Not timed yet.
