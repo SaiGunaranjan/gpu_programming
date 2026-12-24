@@ -6,7 +6,7 @@ What writing the CUDA C++ softmax taught. General CUDA lessons are in
 reduction over (max, denominator) pairs) is in [`LEARNINGS_TRITON.md`](LEARNINGS_TRITON.md) §1.
 
 *Added 2026-12-22, from debugging stage 1 (`softmax_denom_max_kernel`) in [`softmax_two_kernel.cu`](softmax_two_kernel.cu).
-§7-9 (N = 1, stage 2, the check) added 2026-12-23.*
+§7-9 (N = 1, stage 2, the check) added 2026-12-23. §10 (threads that don't divide the block) added 2026-12-24.*
 
 **How stage 1 works.** Each block takes 1024 (max, denominator) pairs and walks through them in
 windows of 256, one element per thread. For each window it finds the max (shuffle inside each warp,
@@ -25,6 +25,8 @@ Line numbers in the quoted reports are from the time of the bug, not from the cu
 | 4 | denominator exactly 2x too big for some N | comparing with the host | shuffles and barriers inside `if (global_idx < num_ele)` | what do the full mask and `__syncthreads()` expect from the threads that skipped the `if`? Which lines really need the check? | guard only the loads, neutral values elsewhere (§5) |
 | 5 | garbage output for N = 1 | `initcheck` | the pass loop never ran, so `old_denom` was never written | *should I start?* and *should I continue?* are separate questions | `(num_ele > 1) \|\| FIRST_PASS` (§7) |
 | 6 | "Softmax incorrect", but the output was right | comparing with a `double` reference | the check used `!=` on floats | do CPU `exp` and GPU `__expf` agree to the last bit? | compare with a tolerance (§9) |
+| 7 | wrong output when `threadsPerBlock` doesn't divide `BLOCK_SIZE` | comparing with a `double` reference | some threads left the window loop early | the loop condition decides two things: does this thread *run* the window, and does it *have an element*? How many windows should every thread run? | every thread runs every window, only the loads are guarded (§10) |
+| 8 | the kernel never finished, for every size | it hung | the `while` loop's counter was never increased | which variable decides when the loop stops, and where does it change? | a `for` loop (§10) |
 
 ---
 
@@ -304,3 +306,57 @@ computed in `double`, and which wrong outputs this check still lets through (all
 
 **Result** (2026-12-23, NVIDIA L4), against a `double` reference: all 56 cases correct at `rtol = 1e-5`,
 for N = 1 to 5,000,000 on five kinds of input, plus LeetGPU's `[1000, 1, 2, 3]`. Worst relative error 3.7e-6.
+
+## 10. When `threadsPerBlock` doesn't divide `BLOCK_SIZE`: separate "runs" from "has an element"
+*Added 2026-12-24.*
+
+The window loop used to be `for (int i = local_tid; i < BLOCK_SIZE; i += blockDim.x)`. With 256 threads and
+`BLOCK_SIZE` = 520, the last window has 8 elements, so only 8 threads (all in warp 0) ran it. If the block is
+smaller than the thread count, some threads never enter the loop at all.
+
+**What went wrong.** Warps 1 to 7 skipped the last window, so they didn't write `warp_denom_sum`. Warp 0 still
+read their slots and got the sums of the **previous** window, which were then counted twice. With 520 equal
+inputs, the denominator should be 520:
+
+| | elements counted | denominator |
+| --- | --- | --- |
+| windows 1 and 2 | 256 + 256 | 512 |
+| window 3, the 8 real elements | 8 | 520 |
+| window 3, leftovers of warps 1-7 | 7 x 32 = 224 | **744** (measured) |
+
+The shuffles were wrong too: lane 0 reads lane 16, which wasn't there. `synccheck` reported 0 errors on the
+wrong runs, so only a check against a correct reference found this.
+
+**First idea: reset `vals` to `-INFINITY` before the loop and after every window.** This changes nothing. Each
+thread reads only its own `vals` slot, right after writing it, so a leftover there can't reach the result.
+When looking for leftovers, ask **who reads this slot, and did someone write it in this window?** Here that
+points at `warp_max` and `warp_denom_sum`.
+
+**Second idea: change the shuffle mask.** Not enough, for the same reasons as in §5: a barrier has no mask, and
+lane 0's first shuffle would read lane 16, which isn't in the smaller mask.
+
+**The fix is §5 again, one level up.** Two changes:
+1. The loop runs `ceil(BLOCK_SIZE / blockDim.x)` windows for **every** thread, so the full mask and the barriers stay
+   correct.
+2. Both global loads also check `i < BLOCK_SIZE`. Threads without an element supply -INFINITY or 0.
+
+The general pattern is in [`CUDA_CPP_GENERAL.md`](../../learnings/CUDA_CPP_GENERAL.md) §4.1e.
+
+**A bug on the way:** the first version was a `while (count < num_loops)` loop that never increased `count`, so it
+hung, even for sizes that divide evenly. In a `for` loop the counter's start, limit and update are on one line,
+which makes this hard to forget. When a kernel hangs for every size, check the loop before the logic.
+
+**Result** (2026-12-24, NVIDIA L4), 44 cases per row (N = 1 to 1,050,000, four kinds of input, `double` reference):
+
+| threads / `BLOCK_SIZE` | old loop | new loop |
+| --- | --- | --- |
+| 256 / 1024, 256 / 512 (divides) | 44 | 44 |
+| 256 / 520 | 11 | 44 |
+| 128 / 520 | 15 | 44 |
+| 64 / 520 | 16 | 44 |
+| 256 / 300 | 11 | 44 |
+| 256 / 100 (block smaller than the threads) | 35 | 44 |
+| 96 / 1024 | 17 | 44 |
+
+The new loop also passes for 32 / 33, 32 / 1024, 512 / 520, 1024 / 520, 1024 / 100 and 1024 / 1024, and
+`memcheck` and `racecheck` are clean. Speed at 256 / 1024 is unchanged.

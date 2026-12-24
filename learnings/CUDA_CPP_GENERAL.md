@@ -408,6 +408,38 @@ loop condition *is* the check.
   size (e.g. `assert(n % BLOCK_SIZE == 0)` on the host). Most people keep it anyway, because it
   costs almost nothing.
 
+#### 4.1e A loop condition can be an early exit too
+*Added 2026-12-24, from `softmax_two_kernel.cu`*
+
+```cpp
+for (int i = threadIdx.x; i < BLOCK_SIZE; i += blockDim.x) { ...shuffles, barriers... }
+```
+There is no `return` here, but if `blockDim.x` doesn't divide `BLOCK_SIZE`, some threads leave the loop one
+round before the others. With 256 threads and `BLOCK_SIZE` = 520, only 8 threads run the last round.
+
+The condition `i < BLOCK_SIZE` answers two questions at once. **Split them:**
+
+| question | decided by | same for every thread? |
+|---|---|---|
+| Does this thread **run** this round? | the loop: `round < ceil(BLOCK_SIZE / blockDim.x)` | yes, always |
+| Does this thread **have an element** in it? | a guard on each global load or store | no |
+
+```cpp
+const int num_rounds = (BLOCK_SIZE + blockDim.x - 1) / blockDim.x;     // rounded up
+for (int round = 0; round < num_rounds; round++)
+{
+    int i = threadIdx.x + round * blockDim.x;
+    bool has_element = (i < BLOCK_SIZE) && (block_start + i < n);
+    float x = has_element ? in[block_start + i] : NEUTRAL;             // 0 for a sum, -INFINITY for a max
+    ...shuffles and barriers, run by every thread...
+}
+```
+Both parts of `has_element` matter: `< n` is the end of the array, `< BLOCK_SIZE` is the end of this block's
+share. Without the second, a block also counts elements that belong to the next block.
+
+If the body has no shuffles or barriers (each thread works alone), the simple loop is fine.
+The full story, with the wrong results: [softmax `LEARNINGS_CUDA_CPP.md`](../kernels/softmax/LEARNINGS_CUDA_CPP.md) §10.
+
 **Rule of thumb:** always check bounds. Use `return` only when nothing after it needs every thread
 of the block or warp.
 

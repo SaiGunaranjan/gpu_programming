@@ -12,8 +12,8 @@ Stage 2 (softmax_kernel): exp(x - max) / denominator for every element.
 Requirements:
 - threadsPerBlock % 32 == 0 (the shuffles use a full mask, so every warp needs 32 lanes).
 - threadsPerBlock <= 1024 (the CUDA maximum per block; warp_max and warp_denom_sum are sized for it).
-- BLOCK_SIZE % threadsPerBlock == 0 (all threads must run the same number of windows, or the
-  __syncthreads() calls don't match up).
+threadsPerBlock doesn't have to divide BLOCK_SIZE, and can be larger than it: every thread runs every
+window, and only the loads check whether the thread has an element.
 
 TODO: add timing. In main: double reference, then a smaller atol.
 
@@ -65,13 +65,22 @@ __global__ void softmax_denom_max_kernel(float* old_max_val, float* old_denom, f
     __shared__ float warp_max[32];       // one per warp; a block has at most 1024 / 32 = 32 warps
     __shared__ float warp_denom_sum[32];
 
-    for (int i = local_tid; i < BLOCK_SIZE; i += blockDim.x)
+    // Every thread runs every window, even when it has no element in the last one, because the shuffles and
+    // barriers below need all threads. (A loop on i < BLOCK_SIZE would let some threads leave early.)
+    const int num_windows = (BLOCK_SIZE + blockDim.x - 1) / blockDim.x; // rounded up
+
+    for (int window = 0; window < num_windows; window++)
     {
+        int i = local_tid + window * blockDim.x;
         int global_idx =  block_start + i;
 
-        // Only the loads are guarded. Threads past the end still take part in the shuffles and barriers
+        // Does this thread have an element? Not if it's past the end of the array, or past the end of this
+        // block (that element belongs to the next block).
+        bool has_element = (global_idx < num_ele) && (i < BLOCK_SIZE);
+
+        // Only the loads are guarded. Threads without an element still take part in the shuffles and barriers
         // below, with values that can't change the result (-INFINITY for the max, 0 for the sum).
-        if (global_idx < num_ele)
+        if (has_element)
             vals[i % blockDim.x] = old_max_val[global_idx];
         else
             vals[i % blockDim.x] = -INFINITY;
@@ -124,7 +133,7 @@ __global__ void softmax_denom_max_kernel(float* old_max_val, float* old_denom, f
         else
         {
             float reg_denom;
-            if (global_idx < num_ele)
+            if (has_element)
                 reg_denom = old_denom[global_idx];
             else
                 reg_denom = 0.0f;
