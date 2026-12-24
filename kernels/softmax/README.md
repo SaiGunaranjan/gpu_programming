@@ -137,4 +137,11 @@ How the columns are computed:
     `vals[local_tid]`, so each thread only uses its own slot, and shared memory is for passing values between
     threads. A register might do. To work out: `reg_val` is overwritten by the max shuffle, but the
     denominator step needs the original value.
-  - Not timed yet.
+  - **`solve()` does extra work around the kernels** (added 2026-12-24; do both before the final timing).
+    Measured in test copies on an NVIDIA L4:
+    - **Allocate and free the working buffers outside the timed part.** `cudaMalloc` / `cudaFree` on every
+      call take most of the time at N = 500,000 (0.77 ms per call, 0.04 ms without them).
+    - **Drop the copy of the input.** It moves 8 of the 20 bytes per element. Without it (and with the
+      buffers outside), N = 100M takes 5.0 ms instead of 12.6 ms, the same as Triton. To work out: pass 1
+      only reads `old_max_val`, so what can it be given instead, and which buffers do later passes need?
+  - Timing code not added yet.

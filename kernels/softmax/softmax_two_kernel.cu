@@ -15,7 +15,11 @@ Requirements:
 threadsPerBlock doesn't have to divide BLOCK_SIZE, and can be larger than it: every thread runs every
 window, and only the loads check whether the thread has an element.
 
-TODO: check whether vals can be a register instead of shared memory, then add timing. In main: double reference, then a smaller atol.
+TODO (details in README.md, "Open issues"):
+- check whether vals can be a register instead of shared memory
+- allocate and free the working buffers outside the timed part, and drop the copy of the input
+- add timing
+- in main: double reference, then a smaller atol
 
 Bugs found while writing this, and what they taught: LEARNINGS_CUDA_CPP.md.
 Build and run: see kernels/README.md (Build and run section).
