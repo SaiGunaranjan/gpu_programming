@@ -289,3 +289,16 @@ Vector add at 25M (details: [`kernels/vector_add/README.md`](../kernels/vector_a
   bigger the effect.
 - **Rule:** inside anything that is timed or called often (`solve()`), make constants on the GPU
   (`torch.full` etc.), never from Python lists, and keep `.item()` / prints out of it.
+
+**`cudaMalloc` and `cudaFree` inside the timed function** *(added 2026-12-24, from `kernels/softmax/softmax_two_kernel.cu`)*.
+They are host calls, and `cudaFree` was measured to wait for the GPU
+([`CUDA_CPP_GENERAL.md`](CUDA_CPP_GENERAL.md) §4.2). The CUDA softmax `solve()` allocates and frees four working buffers
+per call. Time per call at N = 500,000 on an NVIDIA L4, called back to back:
+
+| | time per call |
+| --- | --- |
+| buffers allocated and freed in every call | 0.767 ms |
+| buffers allocated once, outside | 0.042 ms |
+
+So about 95% of the time was not kernel work. The smaller the problem, the more this matters. Allocate working buffers
+once, before the timed part.

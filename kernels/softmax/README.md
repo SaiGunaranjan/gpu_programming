@@ -144,4 +144,6 @@ How the columns are computed:
     - **Drop the copy of the input.** It moves 8 of the 20 bytes per element. Without it (and with the
       buffers outside), N = 100M takes 5.0 ms instead of 12.6 ms, the same as Triton. To work out: pass 1
       only reads `old_max_val`, so what can it be given instead, and which buffers do later passes need?
-  - Timing code not added yet.
+  - **Time it on the RTX 4090** (deferred, user's decision 2026-12-24; after the two items above). Add the timing
+    code to `main` and a row to the performance tables. All the timings here are from that GPU, so numbers from
+    another GPU can't go in the same table.
