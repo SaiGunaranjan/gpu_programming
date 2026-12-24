@@ -11,11 +11,11 @@ Stage 2 (softmax_kernel): exp(x - max) / denominator for every element.
 
 Requirements:
 - threadsPerBlock % 32 == 0 (the shuffles use a full mask, so every warp needs 32 lanes).
-- threadsPerBlock <= 256 (the size of the shared array vals).
+- threadsPerBlock <= 1024 (the CUDA maximum per block; warp_max and warp_denom_sum are sized for it).
 - BLOCK_SIZE % threadsPerBlock == 0 (all threads must run the same number of windows, or the
   __syncthreads() calls don't match up).
 
-TODO: size vals with dynamic shared memory, add timing. In main: double reference, then a smaller atol.
+TODO: add timing. In main: double reference, then a smaller atol.
 
 Bugs found while writing this, and what they taught: LEARNINGS_CUDA_CPP.md.
 Build and run: see kernels/README.md (Build and run section).
@@ -59,8 +59,9 @@ __global__ void softmax_denom_max_kernel(float* old_max_val, float* old_denom, f
     __shared__ float new_max;
     __shared__ float new_denom_sum;
 
-    // TODO: size vals with dynamic shared memory instead of hardcoding 256
-    __shared__ float vals[256];          // this window's values, used for the max and again for the denominator
+    // This window's values, used for the max and again for the denominator. Dynamic shared memory, one float
+    // per thread: the size in bytes (smem_bytes) is passed at launch, so it follows threadsPerBlock.
+    extern __shared__ float vals[];
     __shared__ float warp_max[32];       // one per warp; a block has at most 1024 / 32 = 32 warps
     __shared__ float warp_denom_sum[32];
 
@@ -189,6 +190,8 @@ extern "C" void solve(const float* input, float* output, int N)
     cudaMalloc(&old_max_val, old_max_bytes);
     cudaMemcpy(old_max_val, input, old_max_bytes, cudaMemcpyDeviceToDevice);
 
+    size_t smem_bytes = threadsPerBlock * sizeof(float); // for vals in stage 1; passed at launch, in bytes
+
     float* old_denom;
     size_t old_denom_bytes = N * sizeof(float);
     cudaMalloc(&old_denom, old_denom_bytes);
@@ -212,7 +215,7 @@ extern "C" void solve(const float* input, float* output, int N)
         cudaMemset(new_max_val, 0xFF, new_max_val_bytes);
         cudaMemset(new_denom, 0xFF, new_max_val_bytes);
 
-        softmax_denom_max_kernel<BLOCK_SIZE><<<blocksPerGrid, threadsPerBlock>>>(old_max_val, old_denom, new_max_val, new_denom, num_ele, FIRST_PASS);
+        softmax_denom_max_kernel<BLOCK_SIZE><<<blocksPerGrid, threadsPerBlock, smem_bytes>>>(old_max_val, old_denom, new_max_val, new_denom, num_ele, FIRST_PASS);
 
         // No cudaDeviceSynchronize() needed: the kernel, the copies below and the next launch are on the same
         // stream, so they run in order, and the CPU doesn't use any GPU result here.

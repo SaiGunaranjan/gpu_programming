@@ -183,6 +183,42 @@ memory; the rest stays L1. `cudaFuncAttributePreferredSharedMemoryCarveout` is a
 Fewer resident warps means less work to hide memory latency. Whether the bigger tile pays off is
 for the timing to show.
 
+### 2.5 Dynamic shared memory: the size goes to one launch, and the array's name is yours to choose
+*Added 2026-12-24, from `vals` in `softmax_two_kernel.cu`*
+
+```cpp
+// host, in solve()
+size_t smem_bytes = threadsPerBlock * sizeof(float);     // a number: how many BYTES to reserve
+stage1_kernel<<<blocksPerGrid, threadsPerBlock, smem_bytes>>>(...);
+
+// kernel
+extern __shared__ float vals[];                          // an array of FLOATS: the reserved memory itself
+```
+
+**The two sides aren't connected by name.** The launch passes only a number. `extern __shared__` gives the
+kernel the start of whatever was reserved. So name the array after what it holds: the first version called
+it `smem_bytes` in the kernel too, and `smem_bytes[3]` then looks like byte 3 when it is the 4th float.
+
+**Several arrays share one region.** Two `extern __shared__` arrays in a kernel start at the same address, so
+they overlap. Declare one, reserve enough for all, and split it by hand:
+```cpp
+extern __shared__ float smem[];
+float* a = smem;
+float* b = smem + n;             // launch with 2 * n * sizeof(float)
+```
+
+**The size belongs to a launch, so give it to the kernel that declares the array.** The compiler can't check
+this. In the first version the size was passed to the stage 2 launch, while `vals` is in the stage 1 kernel:
+
+| threads per block | result with the size on the wrong launch (NVIDIA L4) |
+|---|---|
+| 32, 64, 128, 256 | correct output, memcheck 0 errors |
+| 512, 1024 | "illegal memory access"; memcheck: `Invalid __shared__ write of size 4 bytes` |
+
+The small sizes were luck: `vals` sat past the block's own shared arrays, most likely in spare space, because
+the GPU reserves shared memory in larger chunks than asked for. So a correct output and a clean memcheck at
+one size don't prove the size is right. **Test the largest `threadsPerBlock` too.**
+
 ---
 
 ## 3. Floating point: CPU vs GPU results
