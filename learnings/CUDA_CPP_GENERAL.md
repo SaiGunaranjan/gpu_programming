@@ -2,9 +2,10 @@
 
 Lessons that apply across problems: compiling, shared memory, barriers, floating point, launch
 configuration, debugging, memory spaces, vectorized (`float4`) access and alignment, matrices as 1-D
-storage with a 2-D view (masks, warps loading a tile), branches vs predication (warp divergence), sizing the grid from occupancy (grid-stride loops, C++ scope rules). Lessons specific to one problem live next to its code, in
+storage with a 2-D view (masks, warps loading a tile), branches vs predication (warp divergence), sizing the grid from occupancy (grid-stride loops, C++ scope rules), device pointers in host code (values vs pointers, `cudaMemset`, swapping buffers). Lessons specific to one problem live next to its code, in
 `kernels/<op>/LEARNINGS_CUDA_CPP.md`. Triton counterpart: [`TRITON_GENERAL.md`](TRITON_GENERAL.md). Bank conflicts and coalescing:
-[`MEMORY_ACCESS_GENERAL.md`](MEMORY_ACCESS_GENERAL.md).
+[`MEMORY_ACCESS_GENERAL.md`](MEMORY_ACCESS_GENERAL.md). Warp shuffles (`__shfl_down_sync`, masks,
+two-stage block reduction): [`WARP_SHUFFLE_GENERAL.md`](WARP_SHUFFLE_GENERAL.md).
 
 Grouped by topic, not by date. Each entry says **when** it was added and **which kernel** it came
 from. Add new entries to the matching section, or start a new section. Build and run commands live
@@ -12,6 +13,18 @@ in [`kernels/README.md`](../kernels/README.md); this file explains *why* the fla
 
 **Topics to revisit**
 - [ ] §4.1b, "guard each access, no `return`".
+- [ ] **CUDA streams: what "on the same stream" means** (§4.2; added 2026-12-23, from
+  `softmax_two_kernel.cu`). Questions to work through: what is a stream, and what is the default stream?
+  Which calls go into a stream (launches, `cudaMemcpy`, `cudaMemset`) and which don't (`cudaMalloc`,
+  `cudaFree`)? What happens with two streams, and how do you make one wait for the other?
+  What do the `...Async` versions change?
+- [ ] **Float32 rounding error, and `atol` / `rtol`**: written out in
+  [`kernels/reduction/LEARNINGS_CUDA_CPP.md`](../kernels/reduction/LEARNINGS_CUDA_CPP.md) §8.
+  Also for the check in `softmax_two_kernel.cu` (added 2026-12-23; background in §3.3): when does `atol`
+  decide the result, and when does `rtol`? How should `atol` compare with the size of the outputs? Why
+  does a `float` sum of 500,000 values drift by 4e-4? Why must the reference be `double` before `atol`
+  is lowered?
+- [ ] **Loop unrolling and "loads in flight"**: same file, §7.
 
 ---
 
@@ -170,6 +183,42 @@ memory; the rest stays L1. `cudaFuncAttributePreferredSharedMemoryCarveout` is a
 Fewer resident warps means less work to hide memory latency. Whether the bigger tile pays off is
 for the timing to show.
 
+### 2.5 Dynamic shared memory: the size goes to one launch, and the array's name is yours to choose
+*Added 2026-12-24, from `vals` in `softmax_two_kernel.cu`*
+
+```cpp
+// host, in solve()
+size_t smem_bytes = threadsPerBlock * sizeof(float);     // a number: how many BYTES to reserve
+stage1_kernel<<<blocksPerGrid, threadsPerBlock, smem_bytes>>>(...);
+
+// kernel
+extern __shared__ float vals[];                          // an array of FLOATS: the reserved memory itself
+```
+
+**The two sides aren't connected by name.** The launch passes only a number. `extern __shared__` gives the
+kernel the start of whatever was reserved. So name the array after what it holds: the first version called
+it `smem_bytes` in the kernel too, and `smem_bytes[3]` then looks like byte 3 when it is the 4th float.
+
+**Several arrays share one region.** Two `extern __shared__` arrays in a kernel start at the same address, so
+they overlap. Declare one, reserve enough for all, and split it by hand:
+```cpp
+extern __shared__ float smem[];
+float* a = smem;
+float* b = smem + n;             // launch with 2 * n * sizeof(float)
+```
+
+**The size belongs to a launch, so give it to the kernel that declares the array.** The compiler can't check
+this. In the first version the size was passed to the stage 2 launch, while `vals` is in the stage 1 kernel:
+
+| threads per block | result with the size on the wrong launch (NVIDIA L4) |
+|---|---|
+| 32, 64, 128, 256 | correct output, memcheck 0 errors |
+| 512, 1024 | "illegal memory access"; memcheck: `Invalid __shared__ write of size 4 bytes` |
+
+The small sizes were luck: `vals` sat past the block's own shared arrays, most likely in spare space, because
+the GPU reserves shared memory in larger chunks than asked for. So a correct output and a clean memcheck at
+one size don't prove the size is right. **Test the largest `threadsPerBlock` too.**
+
 ---
 
 ## 3. Floating point: CPU vs GPU results
@@ -207,6 +256,55 @@ FMA:     acc = round(acc + a*b)                    // 1 rounding  (what nvcc emi
   are never fused. On the CPU, `std::fma(a,b,c)`.
 - Different summation order (e.g. parallel reductions) is the other main reason GPU and CPU
   results don't match bit for bit.
+
+### 3.3 Writing the check in `main`: types, casts and what it can miss
+*Added 2026-12-23, from the tolerance check in `kernels/softmax/softmax_two_kernel.cu`*
+
+```cpp
+double abs_err = fabs(output_h[i] - (double)output_from_device[i]);
+double tol     = atol + rtol * fabs(output_h[i]);
+if (abs_err > tol) mismatches++;
+```
+
+**Which types?**
+- **Mismatch counter:** `int` is enough when `N` is an `int`, because the count can't exceed `N`. `long long`
+  is only a safe habit for bigger counts. The `printf` format must match: `%d` for `int`, `%lld` for
+  `long long`.
+- **`atol`, `rtol`, `abs_err`, `tol`:** `float` would mostly work, since 1e-5 is about 100x coarser than
+  float rounding. `double` adds almost no rounding error of its own, and it's needed once the reference
+  is `double`.
+
+**One cast is enough.** When one side of a `-` is `double`, C++ converts the other side too.
+
+**A cast can't bring back lost precision, so compute the reference in `double`.** Casting a `float` result
+to `double` keeps its error. Relative error of a softmax denominator summed one element at a time in
+`float` on the host (random inputs in (-10, 10)):
+
+| N | relative error |
+|---|---|
+| 2,000 | 1e-6 |
+| 500,000 | **4e-4**, 40x larger than `rtol = 1e-5` |
+| 100,000,000 | **7e-2** |
+
+At those sizes the reference is less accurate than the kernel it is checking. Declare the sum as `double`,
+and do each step in `double` too: `denom_h += exp((double)input_h[i] - max_val_h);`
+
+**`(double)x` and `static_cast<double>(x)` do the same conversion.** `static_cast` is the safer C++ style:
+it's easy to search for, and it rejects dangerous conversions that `(type)x` silently allows.
+
+**Check that the check can fail.** Give it bad outputs on purpose. Elements flagged, with softmax on random
+inputs and `atol = rtol = 1e-5`:
+
+| bad output | N = 2,000 | N = 500,000 | N = 100M |
+|---|---|---|---|
+| all zeros | 664 | 34,674 (7%) | **0: passes** |
+| all NaN | **0: passes** | **0: passes** | **0: passes** |
+
+- **NaN passes** because every comparison with NaN is false, including `abs_err > tol`. Write it as
+  `if (!(abs_err <= tol))`, or test `isnan` as well.
+- **Zeros pass** when `atol` is larger than the outputs. Choose `atol` well below the values being checked.
+  With `atol = 1e-37`, every zero was caught. Exactly 0 can be too strict: values below about 1e-38 are
+  subnormal, and a float can't store them to full precision.
 
 ---
 
@@ -310,6 +408,38 @@ loop condition *is* the check.
   size (e.g. `assert(n % BLOCK_SIZE == 0)` on the host). Most people keep it anyway, because it
   costs almost nothing.
 
+#### 4.1e A loop condition can be an early exit too
+*Added 2026-12-24, from `softmax_two_kernel.cu`*
+
+```cpp
+for (int i = threadIdx.x; i < BLOCK_SIZE; i += blockDim.x) { ...shuffles, barriers... }
+```
+There is no `return` here, but if `blockDim.x` doesn't divide `BLOCK_SIZE`, some threads leave the loop one
+round before the others. With 256 threads and `BLOCK_SIZE` = 520, only 8 threads run the last round.
+
+The condition `i < BLOCK_SIZE` answers two questions at once. **Split them:**
+
+| question | decided by | same for every thread? |
+|---|---|---|
+| Does this thread **run** this round? | the loop: `round < ceil(BLOCK_SIZE / blockDim.x)` | yes, always |
+| Does this thread **have an element** in it? | a guard on each global load or store | no |
+
+```cpp
+const int num_rounds = (BLOCK_SIZE + blockDim.x - 1) / blockDim.x;     // rounded up
+for (int round = 0; round < num_rounds; round++)
+{
+    int i = threadIdx.x + round * blockDim.x;
+    bool has_element = (i < BLOCK_SIZE) && (block_start + i < n);
+    float x = has_element ? in[block_start + i] : NEUTRAL;             // 0 for a sum, -INFINITY for a max
+    ...shuffles and barriers, run by every thread...
+}
+```
+Both parts of `has_element` matter: `< n` is the end of the array, `< BLOCK_SIZE` is the end of this block's
+share. Without the second, a block also counts elements that belong to the next block.
+
+If the body has no shuffles or barriers (each thread works alone), the simple loop is fine.
+The full story, with the wrong results: [softmax `LEARNINGS_CUDA_CPP.md`](../kernels/softmax/LEARNINGS_CUDA_CPP.md) §10.
+
 **Rule of thumb:** always check bounds. Use `return` only when nothing after it needs every thread
 of the block or warp.
 
@@ -331,6 +461,25 @@ So the `cudaDeviceSynchronize()` in `solve()` (v1/v2) isn't needed for correct r
 the `cudaMemcpy` back to the host already waits. It's still useful for timing and for checking
 errors. Without a sync, a timer measures only how long it took to *queue* the launch, and a crash
 inside the kernel is reported at some later API call.
+
+*Added 2026-12-23, from `kernels/softmax/softmax_two_kernel.cu`, which launches a kernel in a loop:*
+
+- **A chain of kernels and device→device copies needs no sync between the steps**, because they share
+  a stream. Removing both syncs from the softmax `solve()` (inside the pass loop and before the final
+  kernel) left all 56 test cases correct.
+- **The CPU can keep working while the GPU runs.** Updating `num_ele` or `blocksPerGrid` for the next
+  pass is safe, because kernel arguments are captured at launch: changing the variable afterwards
+  doesn't affect a kernel that is already queued.
+- **The question to ask:** does the CPU need a GPU *result*, or need to know the GPU has *finished*?
+  If neither, no sync.
+- This holds for **one stream**. Work on different streams has no guaranteed order.
+- **`cudaFree` isn't a kernel and isn't queued in a stream.** It's a CPU call that acts when it is called.
+  It's still safe right after a launch, because for `cudaMalloc` memory it waits for the GPU first.
+  Measured with a 218 ms kernel (NVIDIA L4): `cudaFree` right after the launch returned after 218 ms, even
+  for a buffer the kernel didn't use. The CUDA docs only say it "**may** perform implicit
+  synchronization", so don't use it as your sync. `cudaFreeAsync` (for `cudaMallocAsync` memory) is
+  the version that is queued in a stream: it returned in 0.03 ms.
+- **So a `cudaFree` inside a timed function hides a sync.** Allocate and free outside the timed part.
 
 
 ### 4.3 `blockDim` = threads per block, never outputs per block
@@ -1011,3 +1160,79 @@ kernel, `input[block_start + i]`) skips elements, reads past the end of the arra
 warp's read off its 128-byte boundary (5 sectors instead of 4). In the reduction this gave an error
 of 22,000 instead of ~3, and a ~4% slowdown. `compute-sanitizer --tool memcheck` catches the
 out-of-bounds part.
+
+---
+
+## 12. Device pointers in host code
+*Added 2026-12-23, from `solve()` in [`kernels/softmax/softmax_two_kernel.cu`](../kernels/softmax/softmax_two_kernel.cu).
+The behaviour below was checked with small test programs.*
+
+`solve()` runs on the **CPU**. A pointer from `cudaMalloc` is a variable on the CPU that holds a **GPU
+address**. The CPU can store it, copy it, swap it and pass it to a kernel, but it can't read or write
+the data behind it.
+
+### 12.1 The CPU can't read `d_ptr[0]`
+
+```cpp
+float max_val = old_max_val[0];     // in solve(): segmentation fault
+```
+
+It compiles, because to the compiler it is an ordinary `float*`. To get the value on the CPU, use
+`cudaMemcpy(&max_val, old_max_val, sizeof(float), cudaMemcpyDeviceToHost)`.
+
+**First ask whether the CPU needs the value at all.** If only the next kernel uses it, pass the pointer
+and let the kernel read `ptr[0]`.
+
+### 12.2 Passing a value or a pointer to a kernel
+
+| | `kernel(..., float max_val)` | `kernel(..., const float* max_val)` |
+|---|---|---|
+| use it when | the CPU already knows the value (`N`, a flag) | the value was **computed on the GPU** |
+| cost for a GPU-computed value | copy to the CPU first, and the CPU **waits** for the GPU | none: no copy, no wait |
+| inside the kernel | `max_val` | `max_val[0]`, a small global read |
+
+### 12.3 `cudaMemset` sets bytes, so it can't write `1.0f`
+
+It repeats **one byte** over the whole buffer:
+
+| byte | as a `float` |
+|---|---|
+| `0x00` | `0.0f` |
+| `0x01` | 2.4e-38, **not** 1 |
+| `0xFF` | NaN |
+
+A float is `(-1)^sign x 1.fraction x 2^(exponent - 127)`. For 1.0 = 1.0 x 2^0:
+
+```
+sign  exponent (127)   fraction
+ 0     01111111        00000000000000000000000
+0011 1111 1000 0000 0000 0000 0000 0000   ->  3F 80 00 00
+```
+
+The four bytes differ, so no single repeated byte can produce it. (The *integer* 1 is `00 00 00 01`.)
+
+- **`0xFF` is a useful debug fill:** a slot that the kernel forgot to write shows up as NaN. The same
+  bits are 2^32 - 1 as an `unsigned int`, but NaN as a `float`.
+- To fill a buffer with `1.0f`, copy it from the CPU or write it in a kernel.
+
+### 12.4 Multi-pass kernels: swap the pointers instead of copying (ping-pong)
+
+When each pass reads `old` and writes `new`, the result has to become the next pass's input. Copying it
+back works. Swapping the two pointers does the same without moving any data:
+
+```cpp
+std::swap(old_buf, new_buf);        // #include <utility>; exchanges two addresses on the CPU
+```
+
+| | reads (`old`) | writes (`new`) | after the swap, `old` is |
+|---|---|---|---|
+| pass 1 | A | B | B, pass 1's result |
+| pass 2 | B | A | A, pass 2's result |
+
+- **Swap after every pass, including the last.** Right after a pass the result is in `new`. It is in
+  `old` only after the swap. Skip the last swap and the next kernel gets the previous pass's data.
+- **Pass 2 writes into buffer A**, so A must not be the caller's `input`. Give the loop its own copy.
+- **Each buffer must be big enough for whatever is written into it.** In a reduction every pass writes
+  less than the one before, so this holds automatically.
+- **Compare Python:** `old = new` also only re-points a name. The difference is that C++ doesn't free
+  the old buffer: if you overwrite its only pointer, it leaks. A swap keeps both pointers.

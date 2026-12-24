@@ -162,6 +162,24 @@ instruction overhead. That is the profiler's job (§10).
 
 GB/s from minimum bytes is **effective bandwidth**; the actual DRAM traffic can be higher.
 
+**Actual vs effective GB/s when versions move different bytes** *(added 2026-12-11, from
+[`kernels/softmax/`](../kernels/softmax/README.md))*. When every version of a kernel moves the same
+bytes (vector add, ReLU, transpose, reduction), the two are the same thing and GB/s ranks versions
+exactly like time. When a change **removes traffic**, they split:
+
+| softmax, N = 100M, RTX 4090 | bytes/elem | time | actual GB/s (bytes moved / t) | effective GB/s (12 B minimum / t) |
+| --- | --- | --- | --- | --- |
+| first version (extra buffer of ones) | 20 | 2.144 ms | 933 (92.5%) | 560 (55.5%) |
+| ones removed | 12 | 1.311 ms | 916 (90.8%) | 916 (90.8%) |
+
+- **Actual GB/s** says how busy DRAM was. Both versions are at the limit, so it barely changes,
+  and the slower version even reads higher (part of its time is a write-only fill, which runs faster
+  than a copy). A high actual GB/s only means the kernel is not wasting *bandwidth*; it can still be
+  wasting *bytes*.
+- **Effective GB/s** uses the same byte count for every version, so it ranks them like time does.
+  The gap between the two (933 vs 560) is the share of traffic that wasn't needed.
+- Report time first; when versions move different bytes, give both GB/s and say which is which.
+
 Use decimal units (GB = 1e9 bytes), like NVIDIA's spec sheets.
 
 ## 8. Problem size: the regimes
@@ -249,3 +267,38 @@ Vector add at 25M (details: [`kernels/vector_add/README.md`](../kernels/vector_a
 - **What does slow kernels down: `-G`** (device debug info). It turns off device optimization, so
   kernels run much slower. Use it only with a debugger (`cuda-gdb`). For source lines in sanitizer
   reports, use `-lineinfo` instead, which keeps the optimizations.
+
+## 12. Host-side calls that make the CPU wait for the GPU
+*(added 2026-12-11, from `kernels/softmax/softmax_triton_two_kernel.py`; details and measurements in
+[`kernels/softmax/LEARNINGS_TRITON.md`](../kernels/softmax/LEARNINGS_TRITON.md) §4)*
+
+- Normally the CPU **runs ahead**: it queues kernel launches while the GPU is still busy, so the GPU
+  always has the next kernel ready, and host overhead (Python, launch calls) overlaps with GPU work.
+- Some calls **make the CPU wait** until the GPU has finished everything queued before them. After
+  the wait the CPU has to queue the next launches one by one, and **the GPU sits idle** while it does.
+  Timers that measure GPU time (`do_bench`, CUDA events) then suddenly include that host time.
+  (It undoes what §6 relies on: during `do_bench`'s L2 flush, Python queues the whole call ahead.)
+- Calls that wait: creating a GPU tensor from CPU data (`torch.tensor([...], device='cuda')`,
+  `t.to('cuda')` / `t.cuda()` on a CPU tensor: a copy from ordinary, pageable CPU memory),
+  `.item()`, `.cpu()`, `print(t)` on a GPU tensor, `torch.cuda.synchronize()`.
+  Calls that don't: `torch.full`, `torch.ones`, `torch.zeros`, `torch.empty` with `device='cuda'`
+  (an allocation plus, except for `empty`, a fill kernel queued like any other launch).
+- Softmax example (RTX 4090, `do_bench`): the same kernels with a 1-element constant made by
+  `torch.tensor([1], device='cuda')` took 0.179 ms at N = 500k; with `torch.full((1,), 1,
+  device='cuda')` 0.0195 ms (**8x**). At N = 100M: 1.378 vs 1.311 ms. The shorter the GPU work, the
+  bigger the effect.
+- **Rule:** inside anything that is timed or called often (`solve()`), make constants on the GPU
+  (`torch.full` etc.), never from Python lists, and keep `.item()` / prints out of it.
+
+**`cudaMalloc` and `cudaFree` inside the timed function** *(added 2026-12-24, from `kernels/softmax/softmax_two_kernel.cu`)*.
+They are host calls, and `cudaFree` was measured to wait for the GPU
+([`CUDA_CPP_GENERAL.md`](CUDA_CPP_GENERAL.md) §4.2). The CUDA softmax `solve()` allocates and frees four working buffers
+per call. Time per call at N = 500,000 on an NVIDIA L4, called back to back:
+
+| | time per call |
+| --- | --- |
+| buffers allocated and freed in every call | 0.767 ms |
+| buffers allocated once, outside | 0.042 ms |
+
+So about 95% of the time was not kernel work. The smaller the problem, the more this matters. Allocate working buffers
+once, before the timed part.

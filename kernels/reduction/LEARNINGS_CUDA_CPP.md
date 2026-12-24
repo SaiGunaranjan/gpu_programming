@@ -168,6 +168,8 @@ within ~1 us; measured 2026-11-26):
 
 ## 5. First warp shuffle: `__shfl_down_sync` for the last 5 tree rounds
 *Added 2026-11-27, from [`reduction_smem_tree_warp_shuffle.cu`](reduction_smem_tree_warp_shuffle.cu).*
+Q&A notes on how the shuffle works (mask vs `width`, out-of-range lanes, partial warps):
+[`learnings/WARP_SHUFFLE_GENERAL.md`](../../learnings/WARP_SHUFFLE_GENERAL.md).
 
 The tree reduction in `reduction_smem_tree.cu` runs down to stride 1 through shared memory, with a
 `__syncthreads()` after every round. Once the stride is 16 or less, all the slots still being added
