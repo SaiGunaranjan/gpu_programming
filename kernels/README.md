@@ -88,7 +88,7 @@ nvcc -arch=native kernels/matmul/matmul_naive.cu -o matmul_naive
 
 | goal | command |
 | --- | --- |
-| out-of-bounds and misaligned accesses | `compute-sanitizer ./prog` (memcheck) |
+| out-of-bounds and misaligned accesses | `compute-sanitizer --tool memcheck ./prog` (also the default without `--tool`) |
 | shared-memory races | `compute-sanitizer --tool racecheck ./prog` |
 | barrier misuse | `compute-sanitizer --tool synccheck ./prog` |
 | reads of uninitialized global memory | `compute-sanitizer --tool initcheck ./prog` |

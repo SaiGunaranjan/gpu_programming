@@ -15,7 +15,7 @@ Requirements:
 threadsPerBlock doesn't have to divide BLOCK_SIZE, and can be larger than it: every thread runs every
 window, and only the loads check whether the thread has an element.
 
-TODO: add timing. In main: double reference, then a smaller atol.
+TODO: check whether vals can be a register instead of shared memory, then add timing. In main: double reference, then a smaller atol.
 
 Bugs found while writing this, and what they taught: LEARNINGS_CUDA_CPP.md.
 Build and run: see kernels/README.md (Build and run section).
@@ -52,6 +52,8 @@ __global__ void softmax_denom_max_kernel(float* old_max_val, float* old_denom, f
     int local_tid = threadIdx.x;
     int block_start = blockIdx.x * BLOCK_SIZE;
     int num_warps = blockDim.x / 32;
+    int warp_id = local_tid / 32;  // which warp of the block this thread is in
+    int lane_id = local_tid % 32;  // its position in that warp
 
     // Running pair for the windows done so far. Every thread has a copy, but only thread 0 uses it.
     float old_max = -INFINITY;
@@ -61,6 +63,7 @@ __global__ void softmax_denom_max_kernel(float* old_max_val, float* old_denom, f
 
     // This window's values, used for the max and again for the denominator. Dynamic shared memory, one float
     // per thread: the size in bytes (smem_bytes) is passed at launch, so it follows threadsPerBlock.
+    // Thread local_tid uses slot vals[local_tid] in every window.
     extern __shared__ float vals[];
     __shared__ float warp_max[32];       // one per warp; a block has at most 1024 / 32 = 32 warps
     __shared__ float warp_denom_sum[32];
@@ -71,7 +74,7 @@ __global__ void softmax_denom_max_kernel(float* old_max_val, float* old_denom, f
 
     for (int window = 0; window < num_windows; window++)
     {
-        int i = local_tid + window * blockDim.x;
+        int i = local_tid + window * blockDim.x; // position in this block's BLOCK_SIZE elements
         int global_idx =  block_start + i;
 
         // Does this thread have an element? Not if it's past the end of the array, or past the end of this
@@ -81,12 +84,12 @@ __global__ void softmax_denom_max_kernel(float* old_max_val, float* old_denom, f
         // Only the loads are guarded. Threads without an element still take part in the shuffles and barriers
         // below, with values that can't change the result (-INFINITY for the max, 0 for the sum).
         if (has_element)
-            vals[i % blockDim.x] = old_max_val[global_idx];
+            vals[local_tid] = old_max_val[global_idx];
         else
-            vals[i % blockDim.x] = -INFINITY;
+            vals[local_tid] = -INFINITY;
 
         // No barrier needed: each thread reads back the slot it wrote itself
-        float reg_val = vals[i % blockDim.x];
+        float reg_val = vals[local_tid];
 
         int stride = 32/2;
 
@@ -96,9 +99,6 @@ __global__ void softmax_denom_max_kernel(float* old_max_val, float* old_denom, f
             reg_val = fmaxf(reg_val, __shfl_down_sync(0xffffffff, reg_val, stride));
             stride /= 2;
         }
-
-        int lane_id = i % 32;
-        int warp_id = (i % blockDim.x) / 32;
 
         if (lane_id == 0) warp_max[warp_id] = reg_val;
 
@@ -128,7 +128,7 @@ __global__ void softmax_denom_max_kernel(float* old_max_val, float* old_denom, f
         float reg_denom_corr;
         if (FIRST_PASS)
         {
-            reg_denom_corr =  __expf(vals[i % blockDim.x] - new_max);
+            reg_denom_corr =  __expf(vals[local_tid] - new_max);
         }
         else
         {
@@ -138,7 +138,7 @@ __global__ void softmax_denom_max_kernel(float* old_max_val, float* old_denom, f
             else
                 reg_denom = 0.0f;
 
-            reg_denom_corr = reg_denom * __expf(vals[i % blockDim.x] - new_max);
+            reg_denom_corr = reg_denom * __expf(vals[local_tid] - new_max);
         }
 
         // Sum within each warp

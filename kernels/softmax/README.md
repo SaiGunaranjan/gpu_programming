@@ -133,4 +133,8 @@ How the columns are computed:
     the host reference in `double` (the `float` host sum is off by 4e-4, more than `rtol`), then lower
     `atol`, and print with `%e`. Questions to work through first: "Topics to revisit" in
     [`CUDA_CPP_GENERAL.md`](../../learnings/CUDA_CPP_GENERAL.md).
+  - **Does `vals` need shared memory at all?** (added 2026-12-24; do this before timing.) Every access is
+    `vals[local_tid]`, so each thread only uses its own slot, and shared memory is for passing values between
+    threads. A register might do. To work out: `reg_val` is overwritten by the max shuffle, but the
+    denominator step needs the original value.
   - Not timed yet.
